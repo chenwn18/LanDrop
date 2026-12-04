@@ -14,7 +14,9 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <thread>
 
 #include "core/util.h"
@@ -144,7 +146,26 @@ bool initializeNetwork(std::string& error) {
 
 void shutdownNetwork() { WSACleanup(); }
 
-fs::path configDirectory() {
+fs::path executableDirectory() {
+    static const fs::path directory = []() -> fs::path {
+        std::vector<wchar_t> buffer(MAX_PATH);
+        for (;;) {
+            const DWORD length = GetModuleFileNameW(
+                nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (length == 0) {
+                return {};
+            }
+            if (static_cast<std::size_t>(length) < buffer.size()) {
+                return fs::path(std::wstring(buffer.data(), length))
+                    .parent_path();
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+    }();
+    return directory;
+}
+
+fs::path userConfigDirectory() {
     wchar_t* buffer = nullptr;
     fs::path result;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_CREATE,
@@ -160,9 +181,70 @@ fs::path configDirectory() {
         }();
         result = fs::path(fallback.empty() ? L"." : fallback) / L"LanDrop";
     }
-    std::error_code ec;
-    fs::create_directories(result, ec);
     return result;
+}
+
+fs::path configDirectory() {
+    const char* override = std::getenv("LANDROP_CONFIG_DIR");
+    if (override != nullptr && *override != '\0') {
+        const std::string text = override;
+        fs::path result;
+        if (isValidUtf8(text)) {
+            result = pathFromUtf8(text);
+        } else {
+            const int length = MultiByteToWideChar(
+                CP_ACP, 0, text.data(), static_cast<int>(text.size()),
+                nullptr, 0);
+            if (length > 0) {
+                std::wstring wide(static_cast<std::size_t>(length), L'\0');
+                MultiByteToWideChar(CP_ACP, 0, text.data(),
+                                    static_cast<int>(text.size()), wide.data(),
+                                    length);
+                result = fs::path(wide);
+            }
+        }
+        if (!result.empty()) {
+            std::error_code ec;
+            result = fs::absolute(result, ec);
+            if (!ec) {
+                fs::create_directories(result, ec);
+                return result;
+            }
+        }
+    }
+
+    static const fs::path directory = []() -> fs::path {
+        const fs::path exe = executableDirectory();
+        if (!exe.empty()) {
+            std::error_code ec;
+            if (fs::is_directory(exe, ec)) {
+                // An existing portable settings file is authoritative even
+                // if the directory later became read-only.  This also keeps
+                // a shipped configuration next to the executable usable.
+                const fs::path existingSettings = exe / L"settings.ini";
+                if (fs::is_regular_file(existingSettings, ec)) {
+                    return exe;
+                }
+                const fs::path probe =
+                    exe / (L".landrop-write-test-" +
+                           std::to_wstring(GetCurrentProcessId()));
+                bool writable = false;
+                {
+                    std::ofstream output(probe.wstring().c_str(),
+                                         std::ios::binary | std::ios::app);
+                    writable = static_cast<bool>(output);
+                }
+                fs::remove(probe, ec);
+                if (writable) {
+                    return exe;
+                }
+            }
+        }
+        return userConfigDirectory();
+    }();
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    return directory;
 }
 
 fs::path defaultReceiveDirectory() {

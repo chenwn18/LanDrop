@@ -79,7 +79,26 @@ bool initializeNetwork(std::string&) { return true; }
 
 void shutdownNetwork() {}
 
-fs::path configDirectory() {
+fs::path executableDirectory() {
+    static const fs::path directory = []() -> fs::path {
+        std::vector<char> buffer(4096);
+        for (;;) {
+            const ssize_t length =
+                ::readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+            if (length < 0) {
+                return {};
+            }
+            if (static_cast<std::size_t>(length) < buffer.size() - 1) {
+                buffer[static_cast<std::size_t>(length)] = '\0';
+                return fs::path(buffer.data()).parent_path();
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+    }();
+    return directory;
+}
+
+fs::path userConfigDirectory() {
     fs::path result;
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
     if (xdg != nullptr && *xdg != '\0') {
@@ -87,9 +106,55 @@ fs::path configDirectory() {
     } else {
         result = homeDirectory() / ".config" / "landrop";
     }
-    std::error_code ec;
-    fs::create_directories(result, ec);
     return result;
+}
+
+fs::path configDirectory() {
+    // Explicit override is useful for tests and portable deployments.
+    const char* override = std::getenv("LANDROP_CONFIG_DIR");
+    if (override != nullptr && *override != '\0') {
+        fs::path result = expandUserPath(pathFromUtf8(override));
+        std::error_code ec;
+        result = fs::absolute(result, ec);
+        if (!ec) {
+            fs::create_directories(result, ec);
+            return result;
+        }
+    }
+
+    static const fs::path directory = []() -> fs::path {
+        const fs::path exe = executableDirectory();
+        if (!exe.empty()) {
+            std::error_code ec;
+            if (fs::is_directory(exe, ec)) {
+                // An existing portable settings file is authoritative even
+                // if the directory later became read-only.  This also keeps
+                // a shipped configuration next to the executable usable.
+                const fs::path existingSettings =
+                    exe / pathFromUtf8("settings.ini");
+                if (fs::is_regular_file(existingSettings, ec)) {
+                    return exe;
+                }
+                const fs::path probe =
+                    exe / pathFromUtf8(".landrop-write-test-" +
+                                       std::to_string(::getpid()));
+                bool writable = false;
+                {
+                    std::ofstream output(probe.c_str(),
+                                         std::ios::binary | std::ios::app);
+                    writable = static_cast<bool>(output);
+                }
+                fs::remove(probe, ec);
+                if (writable) {
+                    return exe;
+                }
+            }
+        }
+        return userConfigDirectory();
+    }();
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    return directory;
 }
 
 fs::path defaultReceiveDirectory() {

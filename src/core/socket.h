@@ -42,7 +42,16 @@ public:
                          std::string& error);
     bool recvAll(void* data, std::size_t size, int timeoutMs,
                  const std::atomic<bool>* abort, std::string& error);
+    // Reads whatever is available, up to `capacity`, instead of insisting on
+    // a fixed byte count.  Used by line-oriented protocols such as FTP where
+    // a command may arrive in pieces and a timeout is not an error.
+    enum class RecvStatus { Data, Closed, Timeout, Aborted, Error };
+    RecvStatus recvSome(void* data, std::size_t capacity,
+                        std::size_t& received, int timeoutMs,
+                        const std::atomic<bool>* abort, std::string& error);
     bool waitReadable(int timeoutMs, const std::atomic<bool>* abort,
+                      bool& aborted, std::string& error) const;
+    bool waitWritable(int timeoutMs, const std::atomic<bool>* abort,
                       bool& aborted, std::string& error) const;
     // Wakes a blocking recv/send in another thread. Used to stop the receive
     // pipeline on cancellation or a local write error without waiting for the
@@ -51,11 +60,17 @@ public:
     void close();
     bool valid() const;
     uint16_t localPort() const;
+    const std::string& localAddress() const { return localAddress_; }
     const std::string& remoteAddress() const { return remoteAddress_; }
 
+    // `errorCode` receives the native socket error when the listener cannot
+    // be created (0 on success).  FTP uses it to distinguish "port already
+    // in use" from "privileged port not permitted" without parsing localized
+    // error text.
     static std::unique_ptr<Socket> createListener(uint16_t port,
                                                   uint16_t& boundPort,
-                                                  std::string& error);
+                                                  std::string& error,
+                                                  int* errorCode = nullptr);
     std::unique_ptr<Socket> acceptConnection(int timeoutMs,
                                              const std::atomic<bool>* abort,
                                              bool& timedOut,
@@ -86,6 +101,7 @@ private:
 
     Native socket_;
     uint16_t localPort_;
+    std::string localAddress_;
     std::string remoteAddress_;
 };
 

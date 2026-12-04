@@ -1,8 +1,12 @@
 #include "state.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
+#include <system_error>
 #include <utility>
+
+#include "util.h"
 
 namespace landrop {
 namespace {
@@ -10,7 +14,50 @@ namespace {
 constexpr std::size_t kMaxLogEntries = 1500;
 constexpr std::size_t kMaxJobRecords = 300;
 constexpr std::size_t kMaxPeerRecords = 256;
+constexpr uint64_t kMaxLogFileBytes = 4 * 1024 * 1024;
 constexpr auto kPeerExpiry = std::chrono::seconds(8);
+
+const char* logLevelText(LogLevel level) {
+    switch (level) {
+        case LogLevel::Info:
+            return "INFO";
+        case LogLevel::LogSuccess:
+            return "OK";
+        case LogLevel::Warning:
+            return "WARN";
+        case LogLevel::Error:
+            return "ERROR";
+    }
+    return "INFO";
+}
+
+std::string logTimestamp(int64_t unixTime) {
+    const std::time_t value = static_cast<std::time_t>(unixTime);
+    std::tm broken{};
+#ifdef _WIN32
+    if (localtime_s(&broken, &value) != 0) {
+        return "1970-01-01 00:00:00";
+    }
+#else
+    if (localtime_r(&value, &broken) == nullptr) {
+        return "1970-01-01 00:00:00";
+    }
+#endif
+    char buffer[64]{};
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d",
+                  broken.tm_year + 1900, broken.tm_mon + 1, broken.tm_mday,
+                  broken.tm_hour, broken.tm_min, broken.tm_sec);
+    return buffer;
+}
+
+std::string oneLineLogText(std::string text) {
+    for (char& c : text) {
+        if (c == '\r' || c == '\n' || c == '\t') {
+            c = ' ';
+        }
+    }
+    return text;
+}
 
 const char* stateName(TransferState state) {
     switch (state) {
@@ -111,6 +158,22 @@ uint16_t CoreState::listenPort() const {
 void CoreState::setListenPort(uint16_t port) {
     std::lock_guard<std::mutex> lock(mutex_);
     listenPort_ = port;
+}
+
+void CoreState::setFtpState(bool listening, uint16_t port) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ftpListening_ = listening;
+    ftpPort_ = port;
+}
+
+bool CoreState::ftpListening() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ftpListening_;
+}
+
+uint16_t CoreState::ftpPort() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ftpPort_;
 }
 
 uint64_t CoreState::addJob(bool outgoing, const std::string& peer,
@@ -225,6 +288,51 @@ bool CoreState::isJobActive(uint64_t id) const {
                        });
 }
 
+bool CoreState::setLogFile(const fs::path& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (logFile_.is_open()) {
+        logFile_.close();
+    }
+    logFilePath_.clear();
+    logFileBytes_ = 0;
+    if (path.empty()) {
+        return true;
+    }
+    std::error_code ec;
+    const fs::path parent = path.parent_path();
+    if (!parent.empty()) {
+        fs::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    const std::uintmax_t existingSize = fs::file_size(path, ec);
+    if (!ec && existingSize > kMaxLogFileBytes) {
+        fs::path oldPath = path;
+        oldPath += pathFromUtf8(".1");
+        fs::remove(oldPath, ec);
+        fs::rename(path, oldPath, ec);
+        ec.clear();
+    }
+    logFile_.open(path, std::ios::binary | std::ios::app);
+    if (!logFile_.is_open()) {
+        return false;
+    }
+    logFilePath_ = path;
+    const std::uintmax_t size = fs::file_size(path, ec);
+    logFileBytes_ = ec ? 0 : static_cast<uint64_t>(size);
+    return true;
+}
+
+void CoreState::closeLogFile() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (logFile_.is_open()) {
+        logFile_.close();
+    }
+    logFilePath_.clear();
+    logFileBytes_ = 0;
+}
+
 void CoreState::log(LogLevel level, const std::string& text) {
     std::lock_guard<std::mutex> lock(mutex_);
     LogEntry entry;
@@ -232,6 +340,35 @@ void CoreState::log(LogLevel level, const std::string& text) {
     entry.level = level;
     entry.unixTime = static_cast<int64_t>(std::time(nullptr));
     entry.text = text;
+    if (logFile_.is_open()) {
+        const std::string line =
+            "[" + logTimestamp(entry.unixTime) + "] [" +
+            logLevelText(entry.level) + "] " + oneLineLogText(entry.text) +
+            "\n";
+        logFile_.write(line.data(), static_cast<std::streamsize>(line.size()));
+        logFile_.flush();
+        if (!logFile_) {
+            logFile_.close();
+            logFilePath_.clear();
+            logFileBytes_ = 0;
+        } else {
+            logFileBytes_ += line.size();
+            if (logFileBytes_ > kMaxLogFileBytes) {
+                logFile_.close();
+                std::error_code ec;
+                fs::path oldPath = logFilePath_;
+                oldPath += pathFromUtf8(".1");
+                fs::remove(oldPath, ec);
+                fs::rename(logFilePath_, oldPath, ec);
+                logFile_.open(logFilePath_,
+                              std::ios::binary | std::ios::app);
+                logFileBytes_ = 0;
+                if (!logFile_) {
+                    logFilePath_.clear();
+                }
+            }
+        }
+    }
     logs_.push_back(std::move(entry));
     while (logs_.size() > kMaxLogEntries) {
         logs_.pop_front();
@@ -309,6 +446,8 @@ UiSnapshot CoreState::snapshot() const {
         result.listenPort = listenPort_;
         result.serverListening = serverListening_;
         result.discoveryActive = discoveryActive_;
+        result.ftpListening = ftpListening_;
+        result.ftpPort = ftpPort_;
         result.serviceMessage = serviceMessage_;
         result.allowIncoming = allowIncoming_;
         result.receiveDirectory = receiveDirectory_;

@@ -529,7 +529,10 @@ void saveCurrentSettings(AppWindow& app) {
     if (app.controller == nullptr) {
         return;
     }
-    landrop::AppSettings settings;
+    // Start from the settings loaded at startup so changing the receive
+    // directory or the incoming-file switch never discards FTP settings
+    // (port, root, credentials) that the user put in settings.ini.
+    landrop::AppSettings settings = app.settings;
     settings.receiveDirectory = app.controller->receiveDirectory();
     settings.allowIncoming =
         app.controller->snapshot().allowIncoming;
@@ -1211,6 +1214,8 @@ void refreshUi(AppWindow& app) {
     signature += L"|" + std::to_wstring(app.snapshot.listenPort);
     signature += L"|" + std::to_wstring(app.snapshot.serverListening);
     signature += L"|" + std::to_wstring(app.snapshot.discoveryActive);
+    signature += L"|" + std::to_wstring(app.snapshot.ftpListening);
+    signature += L"|" + std::to_wstring(app.snapshot.ftpPort);
     signature += L"|" + std::to_wstring(app.snapshot.allowIncoming);
     signature += L"|" + widen(app.snapshot.serviceMessage);
     if (signature != app.headerSignature) {
@@ -1388,6 +1393,9 @@ void drawHeader(AppWindow& app, HDC dc) {
         if (app.snapshot.listenPort != 0) {
             line2 += L":" + std::to_wstring(app.snapshot.listenPort);
         }
+    }
+    if (app.snapshot.ftpListening && app.snapshot.ftpPort != 0) {
+        line2 += L"  ·  FTP:" + std::to_wstring(app.snapshot.ftpPort);
     }
     if (!app.snapshot.deviceName.empty()) {
         line2 += L"  ·  " + widen(app.snapshot.deviceName);
@@ -2098,6 +2106,13 @@ int runWindowsApp(HINSTANCE instance, int showCommand) {
     options.deviceName = landrop::platform::hostName();
     options.allowIncoming = settings.allowIncoming;
     options.enableDiscovery = true;
+    options.enableFtp = true;
+    options.ftpPort = settings.ftpPort;
+    options.ftpRoot = settings.ftpRoot;
+    options.ftpUsername = settings.ftpUsername;
+    options.ftpPassword = settings.ftpPassword;
+    options.logFilePath =
+        landrop::platform::configDirectory() / L"landrop.log";
 
     std::string warning;
     if (!controller.start(options, warning)) {

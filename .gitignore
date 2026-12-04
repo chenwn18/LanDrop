@@ -21,6 +21,8 @@ compile_commands.json
 
 # Runtime artifacts
 *.log
+*.log.*
+/settings.ini
 *.part
 *.part.meta
 .landrop-parts/

@@ -16,7 +16,17 @@ namespace platform {
 bool initializeNetwork(std::string& error);
 void shutdownNetwork();
 
+// Directory containing the running executable, or empty when it cannot be
+// determined.  LanDrop keeps settings.ini and landrop.log here when writable.
+fs::path executableDirectory();
+// Directory used for settings.ini and landrop.log.  Prefers the executable
+// directory (portable layout), then falls back to the per-user config
+// directory when the executable directory is read-only (e.g. installed under
+// /usr/local/bin or Program Files).
 fs::path configDirectory();
+// Per-user configuration directory used as the fallback and for migrating
+// settings written by older LanDrop versions.
+fs::path userConfigDirectory();
 fs::path defaultReceiveDirectory();
 // True for Windows reparse points (including junctions) and symlinks. Used to
 // prevent recursive folder loops and reparse-point escapes.
@@ -61,6 +71,9 @@ public:
     void close();
     bool isOpen() const { return handleIsValid(); }
     uint64_t size() const { return size_; }
+    // Native descriptor/handle for zero-copy send paths (Linux sendfile).
+    // The value is only valid while the reader is open.
+    std::intptr_t nativeHandle() const { return handle_; }
 
 private:
     bool handleIsValid() const;

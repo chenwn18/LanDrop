@@ -17,6 +17,7 @@ namespace landrop {
 
 class ReceiverServer;
 class DiscoveryService;
+class FtpServer;
 
 struct ControllerOptions {
     std::filesystem::path receiveDirectory;
@@ -25,6 +26,16 @@ struct ControllerOptions {
     uint16_t discoveryPort = kDefaultDiscoveryPort;
     bool allowIncoming = true;
     bool enableDiscovery = true;
+    // FTP is an opt-in at the library level so tests and embedders do not
+    // open a port implicitly; the shipped UI enables it on every launch.
+    bool enableFtp = false;
+    uint16_t ftpPort = kDefaultFtpPort;
+    std::filesystem::path ftpRoot;
+    std::string ftpUsername;
+    std::string ftpPassword;
+    // Empty disables file logging (library/tests).  The shipped UI points
+    // this at <configDirectory>/landrop.log.
+    std::filesystem::path logFilePath;
 };
 
 class AppController {
@@ -42,6 +53,7 @@ public:
     void stop();
     bool running() const;
     uint16_t listenPort() const;
+    uint16_t ftpPort() const;
 
     UiSnapshot snapshot() const;
     std::vector<LogEntry> logsAfter(uint64_t sequence) const;
@@ -63,6 +75,7 @@ private:
     CoreState state_;
     std::unique_ptr<ReceiverServer> receiver_;
     std::unique_ptr<DiscoveryService> discovery_;
+    std::unique_ptr<FtpServer> ftp_;
 
     mutable std::mutex lifecycleMutex_;
     std::condition_variable idleCondition_;

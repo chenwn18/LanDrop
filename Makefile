@@ -40,12 +40,13 @@ CORE_SOURCES := \
 	src/core/discovery.cpp \
 	src/core/settings.cpp \
 	src/core/state.cpp \
+	src/core/ftp_server.cpp \
 	src/core/app_controller.cpp \
 	src/platform/file_io.cpp \
 	src/platform/platform_posix.cpp
 
 APP_SOURCES := $(CORE_SOURCES) src/ui/ui_x11.cpp src/main.cpp
-TEST_SOURCES := $(CORE_SOURCES) tests/test_core.cpp
+TEST_SOURCES := $(CORE_SOURCES) tests/test_core.cpp tests/test_ftp.cpp
 HEADERS := $(wildcard src/*.h src/core/*.h src/platform/*.h src/ui/*.h)
 
 .PHONY: all test clean run install

@@ -123,6 +123,11 @@ Socket::Socket(Native native)
         if (getsockname(native, reinterpret_cast<sockaddr*>(&address),
                         &length) == 0) {
             localPort_ = ntohs(address.sin_port);
+            char addressText[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &address.sin_addr, addressText,
+                          sizeof(addressText)) != nullptr) {
+                localAddress_ = addressText;
+            }
         }
     }
 }
@@ -132,6 +137,7 @@ Socket::~Socket() { close(); }
 Socket::Socket(Socket&& other) noexcept
     : socket_(other.socket_),
       localPort_(other.localPort_),
+      localAddress_(std::move(other.localAddress_)),
       remoteAddress_(std::move(other.remoteAddress_)) {
     other.socket_ = kInvalidSocket;
     other.localPort_ = 0;
@@ -142,6 +148,7 @@ Socket& Socket::operator=(Socket&& other) noexcept {
         close();
         socket_ = other.socket_;
         localPort_ = other.localPort_;
+        localAddress_ = std::move(other.localAddress_);
         remoteAddress_ = std::move(other.remoteAddress_);
         other.socket_ = kInvalidSocket;
         other.localPort_ = 0;
@@ -196,6 +203,7 @@ void Socket::close() {
         closeNative(socket_);
         socket_ = kInvalidSocket;
         localPort_ = 0;
+        localAddress_.clear();
     }
 }
 
@@ -288,6 +296,19 @@ bool Socket::waitReadable(int timeoutMs, const std::atomic<bool>* abort,
     aborted = false;
     const WaitStatus status =
         waitSocket(timeoutMs, false, abort, error);
+    if (status == WaitStatus::Ready) {
+        return true;
+    }
+    if (status == WaitStatus::Aborted) {
+        aborted = true;
+    }
+    return false;
+}
+
+bool Socket::waitWritable(int timeoutMs, const std::atomic<bool>* abort,
+                          bool& aborted, std::string& error) const {
+    aborted = false;
+    const WaitStatus status = waitSocket(timeoutMs, true, abort, error);
     if (status == WaitStatus::Ready) {
         return true;
     }
@@ -401,6 +422,11 @@ bool Socket::connectTo(const std::string& host, uint16_t port, int timeoutMs,
         if (getsockname(native, reinterpret_cast<sockaddr*>(&localAddress),
                         &addressLength) == 0) {
             localPort_ = ntohs(localAddress.sin_port);
+            char addressText[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &localAddress.sin_addr, addressText,
+                          sizeof(addressText)) != nullptr) {
+                localAddress_ = addressText;
+            }
         }
         freeaddrinfo(addresses);
         return true;
@@ -599,6 +625,66 @@ bool Socket::sendAllVectored(const void* first, std::size_t firstSize,
     return true;
 }
 
+Socket::RecvStatus Socket::recvSome(void* data, std::size_t capacity,
+                                    std::size_t& received, int timeoutMs,
+                                    const std::atomic<bool>* abort,
+                                    std::string& error) {
+    received = 0;
+    if (!valid()) {
+        error = "套接字未连接";
+        return RecvStatus::Error;
+    }
+    if (capacity == 0) {
+        return RecvStatus::Data;
+    }
+    auto* bytes = static_cast<std::uint8_t*>(data);
+    for (;;) {
+        if (abort != nullptr && abort->load()) {
+            error = "操作已取消";
+            return RecvStatus::Aborted;
+        }
+        const std::size_t request =
+            std::min<std::size_t>(capacity, INT_MAX);
+#ifdef _WIN32
+        const int result = ::recv(
+            socket_, reinterpret_cast<char*>(bytes),
+            static_cast<int>(request), 0);
+#else
+        const int result = static_cast<int>(
+            ::recv(socket_, bytes, request, 0));
+#endif
+        if (result > 0) {
+            received = static_cast<std::size_t>(result);
+            return RecvStatus::Data;
+        }
+        if (result == 0) {
+            error = formatClosedError();
+            return RecvStatus::Closed;
+        }
+        const int code = lastSocketError();
+        if (isInterrupted(code)) {
+            continue;
+        }
+        if (isWouldBlock(code)) {
+            std::string waitError;
+            const WaitStatus status =
+                waitSocket(timeoutMs, false, abort, waitError);
+            if (status == WaitStatus::Ready) {
+                continue;
+            }
+            if (status == WaitStatus::Timeout) {
+                error = "网络接收超时";
+                return RecvStatus::Timeout;
+            }
+            error = waitError.empty() ? "网络接收失败" : waitError;
+            return status == WaitStatus::Aborted ? RecvStatus::Aborted
+                                                 : RecvStatus::Error;
+        }
+        error = "接收数据失败: " + socketErrorText(code);
+        return RecvStatus::Error;
+    }
+}
+
 bool Socket::recvAll(void* data, std::size_t size, int timeoutMs,
                      const std::atomic<bool>* abort, std::string& error) {
     if (!valid()) {
@@ -664,11 +750,19 @@ bool Socket::recvAll(void* data, std::size_t size, int timeoutMs,
 
 std::unique_ptr<Socket> Socket::createListener(uint16_t port,
                                                uint16_t& boundPort,
-                                               std::string& error) {
+                                               std::string& error,
+                                               int* errorCode) {
     boundPort = 0;
+    if (errorCode != nullptr) {
+        *errorCode = 0;
+    }
     Native native = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (native == kInvalidSocket) {
-        error = "创建监听套接字失败: " + socketErrorText(lastSocketError());
+        const int code = lastSocketError();
+        if (errorCode != nullptr) {
+            *errorCode = code;
+        }
+        error = "创建监听套接字失败: " + socketErrorText(code);
         return nullptr;
     }
     int enabled = 1;
@@ -691,13 +785,21 @@ std::unique_ptr<Socket> Socket::createListener(uint16_t port,
     address.sin_port = htons(port);
     if (bind(native, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
         0) {
+        const int code = lastSocketError();
+        if (errorCode != nullptr) {
+            *errorCode = code;
+        }
         error = "无法监听端口 " + std::to_string(port) + ": " +
-                socketErrorText(lastSocketError());
+                socketErrorText(code);
         closeNative(native);
         return nullptr;
     }
     if (listen(native, 32) != 0) {
-        error = "监听端口失败: " + socketErrorText(lastSocketError());
+        const int code = lastSocketError();
+        if (errorCode != nullptr) {
+            *errorCode = code;
+        }
+        error = "监听端口失败: " + socketErrorText(code);
         closeNative(native);
         return nullptr;
     }

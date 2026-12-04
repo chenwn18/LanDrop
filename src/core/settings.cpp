@@ -30,24 +30,61 @@ fs::path SettingsStore::settingsPath() {
 }
 
 AppSettings SettingsStore::load() {
+    return loadFrom(
+        settingsPath(),
+        platform::userConfigDirectory() / pathFromUtf8("settings.ini"),
+        platform::defaultReceiveDirectory());
+}
+
+AppSettings SettingsStore::loadFrom(const fs::path& primaryPath,
+                                    const fs::path& legacyPath,
+                                    const fs::path& defaultReceiveDirectory) {
     AppSettings settings;
-    settings.receiveDirectory = platform::defaultReceiveDirectory();
+    settings.receiveDirectory = defaultReceiveDirectory;
     settings.allowIncoming = true;
 
-    const fs::path path = settingsPath();
+    std::error_code primaryStatusError;
+    const bool primaryOnDisk = fs::exists(primaryPath, primaryStatusError);
     FileReader reader;
     std::string error;
-    if (!reader.open(path, error)) {
+    const bool primaryOpened = reader.open(primaryPath, error);
+    if (primaryOnDisk && !primaryOpened) {
+        // The file exists but cannot be opened (permissions, sharing
+        // violation, or a directory).  Never replace a configuration we
+        // could not read; run with defaults for this session and let the
+        // user fix the file.
         return settings;
     }
-    if (reader.size() == 0 || reader.size() > 64 * 1024) {
-        return settings;
+    bool needsSave = !primaryOnDisk && !primaryOpened;
+    if (!primaryOpened) {
+        // Older builds stored settings under the per-user config directory.
+        // Load once from there and write a copy next to the executable.
+        if (legacyPath != primaryPath) {
+            (void)reader.open(legacyPath, error);
+        }
     }
-    std::string contents(static_cast<std::size_t>(reader.size()), '\0');
-    std::size_t obtained = 0;
-    if (!reader.read(contents.data(), contents.size(), obtained, error) ||
-        obtained != contents.size()) {
-        return settings;
+    const bool legacySource = !primaryOpened && reader.isOpen();
+
+    std::string contents;
+    if (reader.isOpen()) {
+        if (reader.size() > 64 * 1024) {
+            // Do not overwrite a file we cannot safely parse.
+            return settings;
+        }
+        if (reader.size() == 0) {
+            // A zero-byte file is indistinguishable from a first-run stub;
+            // replace it with the defaults below instead of leaving the app
+            // without a usable configuration file.
+            needsSave = true;
+        } else {
+            contents.assign(static_cast<std::size_t>(reader.size()), '\0');
+            std::size_t obtained = 0;
+            if (!reader.read(contents.data(), contents.size(), obtained,
+                             error) ||
+                obtained != contents.size()) {
+                return settings;
+            }
+        }
     }
 
     std::istringstream stream(contents);
@@ -73,16 +110,60 @@ AppSettings SettingsStore::load() {
                 settings.receiveDirectory = candidate;
             }
         } else if (key == "allow_incoming") {
-            bool enabled = settings.allowIncoming;
-            if (parseEnabled(value, enabled)) {
-                settings.allowIncoming = enabled;
+            // The pre-portable per-user file predates the current meaning of
+            // this switch. Start the first portable run from the built-in
+            // default (receiving enabled) instead of migrating an old opt-out;
+            // subsequent changes are stored in the portable settings file.
+            if (!legacySource) {
+                bool enabled = settings.allowIncoming;
+                if (parseEnabled(value, enabled)) {
+                    settings.allowIncoming = enabled;
+                }
             }
+        } else if (key == "ftp_root" && !value.empty() &&
+                   isValidUtf8(value)) {
+            fs::path candidate = expandUserPath(pathFromUtf8(value));
+            if (candidate.is_absolute()) {
+                settings.ftpRoot = candidate;
+            }
+        } else if (key == "ftp_port") {
+            unsigned int port = 0;
+            bool valid = !value.empty();
+            for (char c : value) {
+                if (c < '0' || c > '9') {
+                    valid = false;
+                    break;
+                }
+                port = port * 10 + static_cast<unsigned int>(c - '0');
+                if (port > 65535) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && port != 0) {
+                settings.ftpPort = static_cast<uint16_t>(port);
+            }
+        } else if (key == "ftp_user" && isValidUtf8(value) &&
+                   value.size() <= 256) {
+            settings.ftpUsername = value;
+        } else if (key == "ftp_password" && isValidUtf8(value) &&
+                   value.size() <= 256) {
+            settings.ftpPassword = value;
         }
+    }
+    if (needsSave) {
+        std::string saveError;
+        (void)SettingsStore::saveTo(primaryPath, settings, saveError);
     }
     return settings;
 }
 
 bool SettingsStore::save(const AppSettings& settings, std::string& error) {
+    return saveTo(settingsPath(), settings, error);
+}
+
+bool SettingsStore::saveTo(const fs::path& path, const AppSettings& settings,
+                           std::string& error) {
     if (settings.receiveDirectory.empty()) {
         error = "接收目录为空";
         return false;
@@ -94,14 +175,44 @@ bool SettingsStore::save(const AppSettings& settings, std::string& error) {
         error = "接收目录包含无法保存的字符";
         return false;
     }
+    std::string ftpRootText;
+    if (!settings.ftpRoot.empty()) {
+        ftpRootText = genericPathToUtf8(settings.ftpRoot);
+        if (!isValidUtf8(ftpRootText) ||
+            ftpRootText.find('\n') != std::string::npos ||
+            ftpRootText.find('\r') != std::string::npos) {
+            error = "FTP 根目录包含无法保存的字符";
+            return false;
+        }
+    }
+    auto validCredential = [](const std::string& text) {
+        return isValidUtf8(text) &&
+               text.find('\n') == std::string::npos &&
+               text.find('\r') == std::string::npos &&
+               text.find('\0') == std::string::npos;
+    };
+    if (!validCredential(settings.ftpUsername) ||
+        !validCredential(settings.ftpPassword)) {
+        error = "FTP 用户名或密码包含无法保存的字符";
+        return false;
+    }
     std::ostringstream stream;
     stream << "# LanDrop settings\n";
     stream << "receive_dir=" << directory << "\n";
     stream << "allow_incoming=" << (settings.allowIncoming ? "1" : "0")
            << "\n";
+    if (!ftpRootText.empty()) {
+        stream << "ftp_root=" << ftpRootText << "\n";
+    }
+    stream << "ftp_port=" << settings.ftpPort << "\n";
+    if (!settings.ftpUsername.empty()) {
+        stream << "ftp_user=" << settings.ftpUsername << "\n";
+    }
+    if (!settings.ftpPassword.empty()) {
+        stream << "ftp_password=" << settings.ftpPassword << "\n";
+    }
     const std::string contents = stream.str();
-    return writeFileAtomic(settingsPath(), contents.data(), contents.size(),
-                           error);
+    return writeFileAtomic(path, contents.data(), contents.size(), error);
 }
 
 }  // namespace landrop

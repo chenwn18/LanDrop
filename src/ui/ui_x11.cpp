@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -87,6 +88,9 @@ enum class HitKind {
     OpenReceive,
     CancelJob,
     ClearDone,
+    ViewLogs,
+    CloseLogs,
+    LogBackdrop,
     ColumnDivider,
     TransferRow,
 };
@@ -159,6 +163,7 @@ private:
                    FieldFocus field);
     void drawPeerSelector(XftDraw* draw);
     void drawPeerMenu(XftDraw* draw);
+    void drawLogsOverlay(XftDraw* draw);
     void drawCheckbox(XftDraw* draw);
     void drawDropZone(XftDraw* draw);
     void drawTable(XftDraw* draw);
@@ -191,7 +196,7 @@ private:
     void addPaths(const std::vector<fs::path>& paths);
     void addPathsFromUris(const std::string& data);
     void sendCurrentSelection();
-    void saveSettingsNow();
+    bool saveSettingsNow();
     void setToast(const std::string& message);
 
     void handleEvent(XEvent& event);
@@ -334,6 +339,13 @@ private:
     Rect receiveHint_;
     Rect cancelButton_;
     Rect clearDoneButton_;
+    Rect viewLogsButton_;
+    Rect logsPanel_;
+    Rect closeLogsButton_;
+    bool logsOpen_ = false;
+    int logScroll_ = 0;
+    int logVisibleLines_ = 0;
+    std::deque<landrop::LogEntry> recentLogs_;
     Rect tableHeader_;
     Rect tableBody_;
     Rect progressLabel_;
@@ -908,6 +920,20 @@ void LinuxUi::computeLayout() {
                      activityTop + scale(10), scale(88), scale(28)};
     clearDoneButton_ = {cancelButton_.x - scale(6) - scale(102),
                         activityTop + scale(10), scale(102), scale(28)};
+    viewLogsButton_ = {clearDoneButton_.x - scale(6) - scale(72),
+                       activityTop + scale(10), scale(72), scale(28)};
+
+    const int logPanelWidth =
+        std::max(scale(320),
+                 std::min(windowWidth_ - scale(80), scale(760)));
+    const int logPanelHeight =
+        std::max(scale(220),
+                 std::min(windowHeight_ - scale(80), scale(460)));
+    logsPanel_ = {(windowWidth_ - logPanelWidth) / 2,
+                  (windowHeight_ - logPanelHeight) / 2, logPanelWidth,
+                  logPanelHeight};
+    closeLogsButton_ = {logsPanel_.right() - scale(16) - scale(72),
+                        logsPanel_.y + scale(12), scale(72), scale(28)};
 
     tableHeader_ = {activityCard_.x + scale(14), activityTop + scale(44),
                     activityCard_.w - scale(28), scale(25)};
@@ -989,6 +1015,8 @@ std::string LinuxUi::snapshotSignature() const {
     signature += std::to_string(snapshot_.listenPort);
     signature += snapshot_.serverListening ? '1' : '0';
     signature += snapshot_.discoveryActive ? '1' : '0';
+    signature += snapshot_.ftpListening ? '1' : '0';
+    signature += std::to_string(snapshot_.ftpPort);
     signature += snapshot_.allowIncoming ? '1' : '0';
     signature += snapshot_.serviceMessage;
     signature += landrop::pathToUtf8(snapshot_.receiveDirectory);
@@ -1019,11 +1047,18 @@ void LinuxUi::poll() {
     const auto logs = controller_.logsAfter(lastLogSequence_);
     for (const auto& entry : logs) {
         lastLogSequence_ = std::max(lastLogSequence_, entry.sequence);
+        recentLogs_.push_back(entry);
+        while (recentLogs_.size() > 500) {
+            recentLogs_.pop_front();
+        }
         if (entry.level == landrop::LogLevel::Error ||
             entry.level == landrop::LogLevel::Warning ||
             entry.level == landrop::LogLevel::LogSuccess) {
             setToast(entry.text);
         }
+    }
+    if (!logs.empty() && logsOpen_) {
+        dirty_ = true;
     }
     if (focus_ != FieldFocus::Receive) {
         const std::string controllerPath =
@@ -1360,6 +1395,9 @@ void LinuxUi::drawHeader(XftDraw* draw) {
             info += ":" + std::to_string(snapshot_.listenPort);
         }
     }
+    if (snapshot_.ftpListening && snapshot_.ftpPort != 0) {
+        info += "  ·  FTP:" + std::to_string(snapshot_.ftpPort);
+    }
     if (!snapshot_.deviceName.empty()) {
         info += "  ·  " + snapshot_.deviceName;
     }
@@ -1601,6 +1639,88 @@ void LinuxUi::drawDropZone(XftDraw* draw) {
     drawTextInRect(draw, fontSmall_,
                    hasSelection ? colorMuted_ : colorMuted_, subtitleRect,
                    subtitle, true);
+}
+
+void LinuxUi::drawLogsOverlay(XftDraw* draw) {
+    if (!logsOpen_) {
+        return;
+    }
+    const int radius = scale(12);
+    Rect shadow = logsPanel_;
+    shadow.x += scale(2);
+    shadow.y += scale(3);
+    fillRounded(shadow, radius, colorShadow_);
+    fillRounded(logsPanel_, radius, colorCard_);
+    strokeRounded(logsPanel_, radius, colorAccentBorder_);
+
+    Rect titleRect{logsPanel_.x + scale(20), logsPanel_.y + scale(12),
+                   logsPanel_.w - scale(120), scale(30)};
+    drawTextInRect(draw, fontSection_, colorText_, titleRect, "运行日志",
+                   false);
+    drawButton(draw, closeLogsButton_, "关闭", false, true,
+               HitKind::CloseLogs);
+    fillRect({logsPanel_.x + scale(16), logsPanel_.y + scale(48),
+              logsPanel_.w - scale(32), 1},
+             colorBorder_);
+
+    const int lineHeight = scale(18);
+    const int bodyTop = logsPanel_.y + scale(58);
+    const int bodyBottom = logsPanel_.bottom() - scale(28);
+    logVisibleLines_ = std::max(0, (bodyBottom - bodyTop) / lineHeight);
+    const int total = static_cast<int>(recentLogs_.size());
+    const int maxScroll = std::max(0, total - logVisibleLines_);
+    logScroll_ = std::clamp(logScroll_, 0, maxScroll);
+
+    if (recentLogs_.empty()) {
+        Rect emptyRect{logsPanel_.x + scale(20), bodyTop,
+                       logsPanel_.w - scale(40), lineHeight * 2};
+        drawTextInRect(draw, fontSmall_, colorMuted_, emptyRect,
+                       "暂无日志。启动信息、FTP 连接与传输状态会显示在这里。",
+                       false);
+    } else {
+        const int end = total - logScroll_;
+        const int start = std::max(0, end - logVisibleLines_);
+        int y = bodyTop;
+        for (int index = start; index < end; ++index) {
+            const landrop::LogEntry& entry = recentLogs_[index];
+            const char* level = "信息";
+            UiColor color = colorText_;
+            if (entry.level == landrop::LogLevel::LogSuccess) {
+                level = "完成";
+                color = colorSuccess_;
+            } else if (entry.level == landrop::LogLevel::Warning) {
+                level = "警告";
+                color = colorAccentDark_;
+            } else if (entry.level == landrop::LogLevel::Error) {
+                level = "错误";
+                color = colorDanger_;
+            }
+            std::string text = "[" + landrop::formatClockTime(entry.unixTime) +
+                               "] [" + level + "] " + entry.text;
+            for (char& c : text) {
+                if (c == '\r' || c == '\n' || c == '\t') {
+                    c = ' ';
+                }
+            }
+            Rect lineRect{logsPanel_.x + scale(20), y,
+                          logsPanel_.w - scale(40), lineHeight};
+            drawTextInRect(draw, fontSmall_, color, lineRect, text, false);
+            y += lineHeight;
+        }
+    }
+
+    std::string footer = "共 " + std::to_string(recentLogs_.size()) + " 条";
+    if (logScroll_ > 0) {
+        footer += " · 滚轮向下查看更新";
+    }
+    if (maxScroll > 0) {
+        footer += " · 滚轮向上查看更早";
+    }
+    footer += " · Esc 关闭";
+    Rect footerRect{logsPanel_.x + scale(20),
+                    logsPanel_.bottom() - scale(24),
+                    logsPanel_.w - scale(40), scale(20)};
+    drawTextInRect(draw, fontSmall_, colorMuted_, footerRect, footer, false);
 }
 
 void LinuxUi::drawCheckbox(XftDraw* draw) {
@@ -1921,6 +2041,7 @@ void LinuxUi::drawActivityCard(XftDraw* draw) {
                selectedJobCancelable(), HitKind::CancelJob);
     drawButton(draw, clearDoneButton_, "清除已结束", false, true,
                HitKind::ClearDone);
+    drawButton(draw, viewLogsButton_, "日志", false, true, HitKind::ViewLogs);
     drawTable(draw);
     drawProgress(draw);
 }
@@ -1953,9 +2074,10 @@ void LinuxUi::renderToPixmap() {
     drawReceiveCard(xftDraw_);
     drawActivityCard(xftDraw_);
     drawFooter(xftDraw_);
-    // The discovered-device menu is an overlay: draw it last so it covers the
-    // drop zone and activity card.
+    // The discovered-device menu and the log viewer are overlays: draw them
+    // last so they cover the normal content.
     drawPeerMenu(xftDraw_);
+    drawLogsOverlay(xftDraw_);
     XCopyArea(display_, backBuffer_, window_, gc_, 0, 0,
               static_cast<unsigned int>(windowWidth_),
               static_cast<unsigned int>(windowHeight_), 0, 0);
@@ -1968,6 +2090,15 @@ void LinuxUi::render() {
 }
 
 Hit LinuxUi::hitTest(int x, int y) const {
+    if (logsOpen_) {
+        if (closeLogsButton_.contains(x, y)) {
+            return {HitKind::CloseLogs, -1};
+        }
+        if (logsPanel_.contains(x, y)) {
+            return {};
+        }
+        return {HitKind::LogBackdrop, -1};
+    }
     if (peerMenuOpen_) {
         for (const auto& item : peerMenuRects_) {
             if (item.rect.contains(x, y)) {
@@ -1998,6 +2129,8 @@ Hit LinuxUi::hitTest(int x, int y) const {
         return {HitKind::CancelJob, -1};
     if (clearDoneButton_.contains(x, y))
         return {HitKind::ClearDone, -1};
+    if (viewLogsButton_.contains(x, y))
+        return {HitKind::ViewLogs, -1};
     if (y >= tableHeader_.y && y < tableHeader_.bottom()) {
         for (int i = 0; i < 5; ++i) {
             if (std::abs(x - tableColumnEdges_[i + 1]) <= scale(3)) {
@@ -2036,6 +2169,8 @@ void LinuxUi::updateHover(int x, int y, bool updateCursor) {
         case HitKind::OpenReceive:
         case HitKind::CancelJob:
         case HitKind::ClearDone:
+        case HitKind::ViewLogs:
+        case HitKind::CloseLogs:
             desired = cursorHand_;
             break;
         case HitKind::ColumnDivider:
@@ -2105,16 +2240,20 @@ void LinuxUi::applyReceivePath(bool notify) {
         receiveText_ = landrop::pathToUtf8(controller_.receiveDirectory());
         receiveCursor_ = receiveText_.size();
         settings_.receiveDirectory = controller_.receiveDirectory();
-        saveSettingsNow();
-        if (notify) setToast("接收目录已更新");
+        const bool saved = saveSettingsNow();
+        if (notify && saved) setToast("接收目录已更新");
     }
     dirty_ = true;
 }
 
-void LinuxUi::saveSettingsNow() {
+bool LinuxUi::saveSettingsNow() {
     settings_.receiveDirectory = controller_.receiveDirectory();
     std::string error;
-    landrop::SettingsStore::save(settings_, error);
+    if (landrop::SettingsStore::save(settings_, error)) {
+        return true;
+    }
+    setToast("保存设置失败：" + error);
+    return false;
 }
 
 void LinuxUi::setToast(const std::string& message) {
@@ -2207,8 +2346,9 @@ void LinuxUi::handleAction(Hit hit) {
             const bool next = !snapshot_.allowIncoming;
             controller_.setAllowIncoming(next);
             settings_.allowIncoming = next;
-            saveSettingsNow();
-            setToast(next ? "已允许接收文件" : "已关闭文件接收");
+            if (saveSettingsNow()) {
+                setToast(next ? "已允许接收文件" : "已关闭文件接收");
+            }
             poll();
             break;
         }
@@ -2226,8 +2366,9 @@ void LinuxUi::handleAction(Hit hit) {
                     receiveCursor_ = receiveText_.size();
                     settings_.receiveDirectory =
                         controller_.receiveDirectory();
-                    saveSettingsNow();
-                    setToast("接收目录已更新");
+                    if (saveSettingsNow()) {
+                        setToast("接收目录已更新");
+                    }
                 }
             }
             break;
@@ -2250,6 +2391,17 @@ void LinuxUi::handleAction(Hit hit) {
             controller_.clearFinished();
             selectedJobId_ = 0;
             poll();
+            break;
+        case HitKind::ViewLogs:
+            logsOpen_ = true;
+            logScroll_ = 0;
+            peerMenuOpen_ = false;
+            peerMenuHover_ = -1;
+            break;
+        case HitKind::CloseLogs:
+        case HitKind::LogBackdrop:
+            logsOpen_ = false;
+            logScroll_ = 0;
             break;
         case HitKind::PeerDropdown:
             if (snapshot_.discoveryActive && !snapshot_.peers.empty()) {
@@ -2386,11 +2538,27 @@ void LinuxUi::handleKey(XKeyEvent& event) {
         return;
     }
     if (keySymbol == XK_Escape) {
+        if (logsOpen_) {
+            logsOpen_ = false;
+            logScroll_ = 0;
+            dirty_ = true;
+            return;
+        }
         if (peerMenuOpen_) {
             peerMenuOpen_ = false;
             peerMenuHover_ = -1;
         }
         setFocus(FieldFocus::NoField);
+        dirty_ = true;
+        return;
+    }
+    if (control && (keySymbol == XK_l || keySymbol == XK_L)) {
+        logsOpen_ = !logsOpen_;
+        logScroll_ = 0;
+        if (logsOpen_) {
+            peerMenuOpen_ = false;
+            peerMenuHover_ = -1;
+        }
         dirty_ = true;
         return;
     }
@@ -2463,6 +2631,15 @@ void LinuxUi::handleKey(XKeyEvent& event) {
 
 void LinuxUi::handleButtonPress(XButtonEvent& event) {
     if (event.button == Button4 || event.button == Button5) {
+        if (logsOpen_) {
+            const int direction = event.button == Button4 ? -1 : 1;
+            const int maxScroll =
+                std::max(0, static_cast<int>(recentLogs_.size()) -
+                                logVisibleLines_);
+            logScroll_ = std::clamp(logScroll_ - direction, 0, maxScroll);
+            dirty_ = true;
+            return;
+        }
         if (peerMenuOpen_ && peerMenuRect_.contains(event.x, event.y)) {
             const int direction = event.button == Button4 ? -1 : 1;
             peerMenuScroll_ = std::clamp(peerMenuScroll_ + direction, 0,
@@ -3215,6 +3392,13 @@ int runLinuxApp(int argc, char** argv) {
     options.deviceName = landrop::platform::hostName();
     options.allowIncoming = settings.allowIncoming;
     options.enableDiscovery = true;
+    options.enableFtp = true;
+    options.ftpPort = settings.ftpPort;
+    options.ftpRoot = settings.ftpRoot;
+    options.ftpUsername = settings.ftpUsername;
+    options.ftpPassword = settings.ftpPassword;
+    options.logFilePath =
+        landrop::platform::configDirectory() / "landrop.log";
     std::string warning;
     if (!controller.start(options, warning)) {
         std::fprintf(stderr, "LanDrop: %s\n", warning.c_str());

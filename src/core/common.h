@@ -11,6 +11,9 @@ inline constexpr const char* kAppVersion = "1.0.0";
 inline constexpr uint16_t kProtocolVersion = 1;
 inline constexpr uint16_t kDefaultTcpPort = 47653;
 inline constexpr uint16_t kDefaultDiscoveryPort = 47654;
+// Standard FTP uses port 21, which needs administrator/root privileges on
+// Linux.  LanDrop uses an unprivileged port so it can start with the app.
+inline constexpr uint16_t kDefaultFtpPort = 2121;
 inline constexpr std::size_t kMaxFramePayload = 1024 * 1024;
 // Fill a complete protocol frame per write. The four-byte file index is part
 // of every FileData payload, so the data chunk is four bytes smaller.

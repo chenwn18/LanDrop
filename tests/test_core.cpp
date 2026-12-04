@@ -22,6 +22,7 @@
 #include "core/sha256.h"
 #include "core/socket.h"
 #include "core/util.h"
+#include "test_ftp.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -1433,17 +1434,27 @@ void testTraversalRejection(WorkDir& work) {
                  proto::kHandshakeTimeoutMs);
 
     bool gotPathError = false;
+    std::string responseDetail = "no response";
     try {
         const proto::Frame response = channel.read(5000);
+        responseDetail =
+            "frame type " +
+            std::to_string(static_cast<int>(response.type));
         if (response.type == proto::MessageType::Error) {
             const proto::ErrorMessage remote = proto::parseError(response.payload);
+            responseDetail += ", code " +
+                              std::to_string(static_cast<int>(remote.code)) +
+                              ": " + remote.message;
             gotPathError = remote.code == proto::ErrorCode::PathRejected;
         }
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
         // A closed connection is also an acceptable rejection as long as no
-        // file escaped.
+        // file escaped, but the specific path rejection is what this test
+        // asserts; keep the reason visible when it differs.
+        responseDetail = std::string("exception: ") + error.what();
     }
-    check(gotPathError, "receiver rejects parent traversal path");
+    check(gotPathError,
+          "receiver rejects parent traversal path (" + responseDetail + ")");
     check(!fs::exists(receiveRoot.parent_path() / "escape.txt"),
           "path traversal did not create a file outside inbox");
     receiver.stop();
@@ -1472,6 +1483,7 @@ int main() {
         testDiscoveryShutdown(work);
         testSendOnlyDiscovery(work);
         testTraversalRejection(work);
+        landrop_test::runFtpTests(g_checks, g_failures);
     } catch (const std::exception& error) {
         ++g_failures;
         std::cerr << "[FAIL] unexpected exception: " << error.what() << "\n";

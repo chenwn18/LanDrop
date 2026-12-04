@@ -16,8 +16,9 @@ LanDrop 是一个用来在局域网内直接互传文件的桌面工具：拖入
 - 异步非阻塞 socket + 后台工作线程：准备、校验、传输和接收期间界面保持可响应。
 - 传输列表显示方向、设备、当前项目、进度、速度、状态；可拖动表头分隔线调整列宽（长文件名可加宽“当前项目”列查看）；可取消本机发起的任务。
 - 发送任务成功后自动清空已发送的文件选择，拖放区恢复为“将文件或文件夹拖到这里”；失败或取消则保留选择，便于直接重试。
-- 接收目录和“允许接收”开关保存在用户配置目录。
-- 友好的错误提示和启动诊断；Windows 与 Linux 都会在“传输活动”底部显示最近的成功/警告/错误提示（约 7 秒），Windows 另提供内置日志查看。
+- 内嵌 FTP 服务器，随应用启动自动开启（默认 TCP `2121`，无需界面开关）：Windows 资源管理器、`curl`、FileZilla、Python `ftplib` 等标准客户端可直接上传/下载，对端无需安装 LanDrop。支持 PASV/EPSV、主动模式、UTF-8 文件名、`REST` 断点续传、`LIST`/`MLSD`、上传 `fsync` 落盘确认和路径逃逸防护；匿名写入跟随“允许其他设备发送文件”开关，关闭后匿名客户端只读。
+- `settings.ini` 和运行日志 `landrop.log` 默认保存在可执行文件所在目录（便携布局）；已有 `settings.ini` 时直接使用，首次运行才生成。目录不可写且没有配置文件时回退到用户配置目录。FTP 根目录默认跟随接收目录，可用 `settings.ini` 覆盖并配置用户名/密码。
+- 友好的错误提示和启动诊断；Windows 与 Linux 都会在“传输活动”底部显示最近的成功/警告/错误提示（约 7 秒）。两端都有内置日志查看：Windows 为“日志”按钮，Linux 为“传输活动”标题栏的“日志”按钮或 `Ctrl+L`；完整日志同时写入 `landrop.log`。
 - Linux 桌面集成：XDND 拖放、`Ctrl+V` 剪贴板粘贴、XIM 输入法中文输入、`~/` 路径展开、启动自动获得键盘焦点，并提供 `.desktop` 菜单项与图标。
 
 ## 系统兼容性
@@ -26,9 +27,9 @@ LanDrop 是一个用来在局域网内直接互传文件的桌面工具：拖入
 |------|------|
 | Windows 7 / 8.1 / 10 / 11 | 面向 Win7 及以上 API 编写；原生 Win32 UI；32 位构建可运行于 32/64 位 Windows |
 | Linux | 原生 X11 + Xft 界面；支持 X11 桌面、中文显示、XDND 拖放 |
-| 网络 | IPv4 局域网；TCP 47653，UDP 47654（设备发现） |
+| 网络 | IPv4 局域网；TCP 47653（LanDrop 传输）、UDP 47654（设备发现）、TCP 2121（FTP，可配置，占用时自动顺延）及被动数据临时端口 |
 
-当前版本已在 Windows 11（64 位系统）上完成编译、核心测试和双实例 GUI 实机传输验证；Linux 版本已在 Ubuntu 22.04（X11 桌面）实机完成编译、核心测试、ASan/UBSan、ThreadSanitizer、XDND 拖放、剪贴板粘贴、GUI 发送/接收，并与 Windows 11 完成双向真机传输（含中文文件名与空文件/空目录）。Windows 7/8.1 以及非 Ubuntu 的 Linux 发行版仍建议在目标机器上做一次最终现场验证；Windows 7 的导入 API 已按 Win7 避免使用 Win8/Win10 专属接口。
+当前版本已在 Windows 11（64 位系统）上完成编译、核心测试和双实例 GUI 实机传输验证；Linux 版本已在 Ubuntu 22.04（X11 桌面）实机完成编译、核心测试、ASan/UBSan、ThreadSanitizer、XDND 拖放、剪贴板粘贴、GUI 发送/接收，并与 Windows 11 完成双向真机传输（含中文文件名与空文件/空目录）。内嵌 FTP 服务器已在 Linux 下用内置测试客户端、`curl`（EPSV/PASV）和 Python `ftplib` 完成上传、下载、目录列表和断点续传验证；Windows 资源管理器的 FTP 互操作尚未在本次环境中实机验证。Windows 7/8.1 以及非 Ubuntu 的 Linux 发行版仍建议在目标机器上做一次最终现场验证；Windows 7 的导入 API 已按 Win7 避免使用 Win8/Win10 专属接口。
 
 ### “干净系统双击即用”的说明
 
@@ -55,6 +56,7 @@ Linux 版本是常规动态 ELF，依赖系统桌面的 X11、Xft、fontconfig�
    - 从“发现的设备”下拉框选择，或手动输入目标 IP；
    - 点击“发送”。传输成功后已选文件会自动清空；失败/取消时保留，便于重试。
 6. 传输完成后，文件位于接收端所选目录；嵌套文件夹结构会保留。
+7. 对端不想安装 LanDrop 时，用任意 FTP 客户端连接 `ftp://接收端IP:2121/`：默认匿名读写，根目录就是接收目录；Windows 资源管理器可直接在地址栏输入该地址。详细用法、认证配置和安全边界见 [`docs/FTP.md`](docs/FTP.md)。
 
 > 也可以把文件/文件夹拖动到 `LanDrop.exe` 图标上启动，程序会把它们预加载到发送列表。
 >
@@ -172,6 +174,20 @@ make ARCH_FLAGS=-m32
 - **WSL 默认没有 X11 显示，无法直接运行 GUI。** 请使用 WSLg、配置 X server 或真实 Linux 桌面。核心网络层可独立通过测试二进制验证。
 - Linux 端已在 Ubuntu 22.04（X11 桌面）实机完成编译、核心测试、ASan/UBSan、ThreadSanitizer，以及拖放、粘贴、中文界面、发送/接收和 Windows 真机互操作验证。
 
+## FTP 服务器
+
+应用启动时会自动监听 TCP `2121`（被占用时自动顺延到 `2122`、`2123`……最多 100 个候选，即 `2121`–`2220`），顶部信息栏显示实际端口，日志中会打印完整地址和根目录。如果配置了 `1024` 以下的端口但当前用户无权绑定，会自动回退到 `2121` 起的非特权端口并在日志中说明，不会去占用 SSH 等相邻特权端口。它主要面向“一台电脑开着 LanDrop，另一台只使用系统自带 FTP 客户端”的场景：
+
+- **根目录**：默认等于接收目录，因此 FTP 上传的文件会出现在接收目录，LanDrop 收到的文件也可以直接下载；可通过 `settings.ini` 的 `ftp_root` 指向独立目录。
+- **与接收开关的关系**：界面上的“允许其他设备发送文件”不关闭 FTP，但会约束匿名写入；关闭后匿名客户端只能下载，上传/删除/重命名/建目录返回 `550`。配置 `ftp_user`/`ftp_password` 后，认证用户可正常写入。
+- **认证**：默认匿名模式；在 `settings.ini` 设置 `ftp_user`/`ftp_password` 后必须使用该凭据，连续 5 次失败会断开。启动日志会明确提示当前是匿名读写还是匿名只读。
+- **协议**：PASV/EPSV（默认）和 PORT/EPRT 主动模式；UTF-8；`REST` 断点续传；`LIST`/`NLST`/`MLSD`；`STOR`/`APPE`/`RETR`；`MKD`/`RMD`/`DELE`/`RNFR`/`RNTO`。
+- **可靠性**：上传完成后 `fsync` 再返回 `226`；失败保留部分文件供续传；30 秒无进展中止；路径穿越、符号链接/junction 逃逸和 `.landrop-parts` 缓存目录均被拒绝。
+- **性能**：4 MiB socket 缓冲、1 MiB 用户态块、Linux 下载 `sendfile()` 零拷贝；本机回环实测下载约 2 GiB/s、上传约 300–400 MiB/s。
+- **安全**：FTP 是明文协议，默认匿名可写，但匿名写入受“允许其他设备发送文件”开关约束；关闭该开关后匿名客户端只能下载。请只在可信局域网使用；当前版本没有 FTP 界面开关，不需要时请用系统防火墙阻止控制端口及被动数据端口。`ftp_port` 指向已占用端口不能可靠关闭 FTP，因为服务器会自动顺延到下一个可用端口。
+
+完整命令列表、配置示例、防火墙说明和测试方法见 [`docs/FTP.md`](docs/FTP.md)。
+
 ## 断点续传与完整性校验
 
 ### 接收流程
@@ -207,9 +223,10 @@ make ARCH_FLAGS=-m32
 
 ## 端口、防火墙与安全边界
 
-- 固定端口：TCP `47653`（传输）、UDP `47654`（发现）；目标地址支持 `192.168.1.5` 或 `192.168.1.5:47653`。
-- Windows 防火墙需放行专用网络；企业网络若启用 AP 隔离/客户端隔离，设备间可能无法直连。
-- **没有加密、认证或密码/PIN。** 收到传输请求会自动接收（可在 UI 关闭接收）。该工具面向可信局域网，不建议在公共 Wi-Fi 或公网暴露端口。
+- 固定端口：TCP `47653`（LanDrop 传输）、UDP `47654`（发现）、TCP `2121`（FTP，可用 `settings.ini` 修改，占用时顺延到 `2122`–`2220`）；目标地址支持 `192.168.1.5` 或 `192.168.1.5:47653`。FTP 被动模式使用系统临时端口。
+- Windows 防火墙需放行专用网络；企业网络若启用 AP 隔离/客户端隔离，设备间可能无法直连。FTP 还需要放行程序或被动数据端口，详见 [`docs/FTP.md`](docs/FTP.md)。
+- **LanDrop 点对点传输没有加密、认证或密码/PIN。** 收到传输请求会自动接收（可在 UI 关闭接收）。该工具面向可信局域网，不建议在公共 Wi-Fi 或公网暴露端口。
+- **FTP 默认匿名读写且为明文传输。** 同一局域网内任何人都可以读取、上传、覆盖或删除 FTP 根目录下的文件。请只在可信网络使用，或通过 `settings.ini` 配置 `ftp_user`/`ftp_password`，并把 `ftp_root` 指向专门的共享目录。FTP 当前不支持 FTPS/TLS。
 - 接收端有路径穿越与符号链接逃逸防护；会拒绝目标路径上已存在的符号链接、Windows 重解析点、危险组件、重复路径、文件/目录冲突和超出接收根目录的路径。
 - 路径大小写按接收目录所在文件系统的实际规则处理：在 Linux/ext4 等大小写敏感文件系统上，`Report.txt` 与 `report.txt` 是两个独立文件，顶层名称不会被重命名，同一清单内的大小写变体也不会互相覆盖；在 Windows 或大小写不敏感挂载（SMB/vfat 等）上，同一清单内仅大小写不同的路径会在写入前被拒绝，避免一次传输内部互相覆盖。不同传输之间仍遵循该文件系统对同名文件的规则。
 - 同名最终文件会在新数据完整校验后被覆盖；若已有文件大小和 SHA-256 与待传文件一致，则直接跳过传输。没有“保留两者”的冲突对话框。
@@ -221,17 +238,44 @@ make ARCH_FLAGS=-m32
 
 ## 配置与日志
 
-- Windows：`%APPDATA%\LanDrop\settings.ini`
-- Linux：`$XDG_CONFIG_HOME/landrop/settings.ini` 或 `~/.config/landrop/settings.ini`
+默认采用便携布局，配置和日志都放在可执行文件所在目录：
 
-配置项：
+- Windows：`LanDrop.exe` 同目录下的 `settings.ini` 和 `landrop.log`
+- Linux：`landrop` 同目录下的 `settings.ini` 和 `landrop.log`
+
+可执行文件目录中已经存在 `settings.ini` 时会直接读取该文件，不会用默认配置覆盖它；即使该目录后来变成只读也优先使用它。只有目录可写但还没有配置文件时，首次启动才会生成默认配置。
+
+如果可执行文件目录不可写且没有 `settings.ini`，会自动回退到用户配置目录：
+
+- Windows：`%APPDATA%\LanDrop\`
+- Linux：`$XDG_CONFIG_HOME/landrop/` 或 `~/.config/landrop/`
+
+旧版本写在用户配置目录中的 `settings.ini` 会在首次启动时自动读取并复制到可执行文件目录（如果该目录可写）。迁移时 `receive_dir` 等配置会保留，但“允许其他设备发送文件”不继承旧文件里的关闭状态：新的便携配置首次生成时默认勾选（接收开启），之后以可执行文件目录下的 `settings.ini` 为准。配置项：
 
 ```ini
 receive_dir=C:/Users/name/Downloads/LanDrop
 allow_incoming=1
+ftp_port=2121
+# ftp_root=D:/LanDrop-FTP
+# ftp_user=landrop
+# ftp_password=change-me
 ```
 
-Windows 界面提供“日志”按钮查看最近运行日志（可 Ctrl+C 复制）。Linux 版本将最近错误/提示显示在窗口底部状态行。
+运行日志写入 `landrop.log`，每行带日期、时间和级别；超过约 4 MiB 时会轮转为 `landrop.log.1`。实时查看：
+
+```bash
+# Linux
+tail -f ./landrop.log
+
+# Windows PowerShell
+Get-Content .\landrop.log -Wait -Tail 50
+```
+
+界面内查看：
+
+- Windows：点击“日志”按钮，显示最近日志并可 `Ctrl+C` 复制。
+- Linux：点击“传输活动”标题栏的“日志”按钮，或按 `Ctrl+L`；可用滚轮查看更早的记录，`Esc` 关闭。
+- 两端窗口底部的状态行仍会短暂显示最近的成功/警告/错误提示（约 7 秒）。
 
 ## 架构与工程结构
 
@@ -252,6 +296,7 @@ LanDrop/
 │   │   ├── sender.*              # 发送状态机、自动续传重连
 │   │   ├── receiver.*            # 监听、清单校验、接收/校验/原子落盘
 │   │   ├── discovery.*           # UDP 局域网设备发现
+│   │   ├── ftp_server.*          # 内嵌 FTP 服务器（PASV/EPSV/REST/UTF-8）
 │   │   ├── state.*               # 线程安全 UI 状态/日志/任务列表
 │   │   ├── app_controller.*      # 生命周期与任务编排
 │   │   ├── sha256.*              # 无依赖 SHA-256
@@ -261,8 +306,10 @@ LanDrop/
 │       ├── ui_win.cpp            # 原生 Win32 界面
 │       └── ui_x11.cpp            # Xlib + Xft 界面，含 XDND 拖放
 ├── tests/test_core.cpp           # 单元 + 端到端 + 断线续传 + 安全测试
+├── tests/test_ftp.cpp            # FTP 上传/下载/续传/并发/安全测试
 ├── tools/                        # 图标生成、Windows GUI 冒烟测试
 ├── docs/PROTOCOL.md              # 私有协议 v1 说明
+├── docs/FTP.md                   # FTP 使用、配置、可靠性与安全说明
 └── README.md
 ```
 

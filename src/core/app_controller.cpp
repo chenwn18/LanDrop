@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "discovery.h"
+#include "ftp_server.h"
 #include "platform.h"
 #include "receiver.h"
 #include "sender.h"
@@ -119,6 +120,13 @@ bool AppController::start(const ControllerOptions& options,
         state_.log(LogLevel::Warning, message);
     };
 
+    if (!options.logFilePath.empty()) {
+        if (!state_.setLogFile(options.logFilePath)) {
+            addWarning("无法写入运行日志: " +
+                       pathToUtf8(options.logFilePath));
+        }
+    }
+
     std::string deviceName = trim(options.deviceName);
     if (deviceName.empty()) {
         deviceName = platform::hostName();
@@ -172,7 +180,8 @@ bool AppController::start(const ControllerOptions& options,
         }
     }
 
-    state_.setDeviceInfo(deviceName, platform::localIpv4Addresses());
+    const std::vector<std::string> localIps = platform::localIpv4Addresses();
+    state_.setDeviceInfo(deviceName, localIps);
     state_.setReceiveDirectory(normalizedDirectory);
     state_.setAllowIncoming(options.allowIncoming);
 
@@ -200,6 +209,22 @@ bool AppController::start(const ControllerOptions& options,
         }
     }
 
+    if (options.enableFtp) {
+        FtpServerOptions ftpOptions;
+        ftpOptions.port = options.ftpPort;
+        ftpOptions.root = options.ftpRoot;
+        ftpOptions.username = options.ftpUsername;
+        ftpOptions.password = options.ftpPassword;
+        ftp_ = std::make_unique<FtpServer>(state_, std::move(ftpOptions));
+        std::string ftpError;
+        if (!ftp_->start(ftpError)) {
+            addWarning("FTP 服务器启动失败: " + ftpError);
+            ftp_.reset();
+        }
+    }
+    const bool ftpListening = ftp_ && ftp_->running();
+    state_.setFtpState(ftpListening, ftpListening ? ftp_->port() : 0);
+
     const bool listening = receiver_ && receiver_->running();
     const bool discovering = discovery_ && discovery_->running();
     const std::string serviceMessage =
@@ -219,6 +244,19 @@ bool AppController::start(const ControllerOptions& options,
                    "局域网设备发现已开启（UDP " +
                        std::to_string(options.discoveryPort) + "）");
     }
+    if (ftpListening) {
+        if (!ftp_->startupNotice().empty()) {
+            state_.log(LogLevel::Warning, ftp_->startupNotice());
+        }
+        const std::string ftpIp =
+            localIps.empty() ? std::string("127.0.0.1") : localIps.front();
+        const fs::path ftpRootForLog =
+            options.ftpRoot.empty() ? normalizedDirectory : options.ftpRoot;
+        state_.log(LogLevel::Info,
+                   "FTP 服务器已启动: ftp://" + ftpIp + ":" +
+                       std::to_string(ftp_->port()) + "/，根目录: " +
+                       pathToUtf8(ftpRootForLog));
+    }
     warning = serviceMessage == "接收服务运行中" ? "" : serviceMessage;
     started_ = true;
     return true;
@@ -227,7 +265,8 @@ bool AppController::start(const ControllerOptions& options,
 void AppController::stop() {
     {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
-        if (!started_ && !receiver_ && !discovery_ && activeOutgoing_ == 0) {
+        if (!started_ && !receiver_ && !discovery_ && !ftp_ &&
+            activeOutgoing_ == 0) {
             return;
         }
         shuttingDown_ = true;
@@ -242,18 +281,24 @@ void AppController::stop() {
     if (receiver_) {
         receiver_->stop();
     }
+    if (ftp_) {
+        ftp_->stop();
+    }
 
     {
         std::unique_lock<std::mutex> lock(lifecycleMutex_);
         idleCondition_.wait(lock, [this]() { return activeOutgoing_ == 0; });
         discovery_.reset();
         receiver_.reset();
+        ftp_.reset();
         cancels_.clear();
         started_ = false;
         shuttingDown_ = false;
     }
+    state_.setFtpState(false, 0);
     state_.setServerState(false, false, "服务已停止");
     state_.log(LogLevel::Info, "LanDrop 已停止");
+    state_.closeLogFile();
 }
 
 bool AppController::running() const {
@@ -262,6 +307,8 @@ bool AppController::running() const {
 }
 
 uint16_t AppController::listenPort() const { return state_.listenPort(); }
+
+uint16_t AppController::ftpPort() const { return state_.ftpPort(); }
 
 UiSnapshot AppController::snapshot() const { return state_.snapshot(); }
 

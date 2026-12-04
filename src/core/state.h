@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -68,6 +69,8 @@ struct UiSnapshot {
     uint16_t listenPort = 0;
     bool serverListening = false;
     bool discoveryActive = false;
+    bool ftpListening = false;
+    uint16_t ftpPort = 0;
     std::string serviceMessage;
     bool allowIncoming = true;
     fs::path receiveDirectory;
@@ -109,6 +112,9 @@ public:
     std::string deviceName() const;
     uint16_t listenPort() const;
     void setListenPort(uint16_t port);
+    void setFtpState(bool listening, uint16_t port);
+    bool ftpListening() const;
+    uint16_t ftpPort() const;
 
     uint64_t addJob(bool outgoing, const std::string& peer,
                     uint32_t itemCount, uint32_t fileCount,
@@ -121,6 +127,11 @@ public:
     bool hasActiveJobs() const;
     bool isJobActive(uint64_t id) const;
 
+    // Appends every log entry to a file (settings.ini's directory by
+    // default). Empty path disables file logging. Returns false when the file
+    // cannot be opened; logging in memory continues either way.
+    bool setLogFile(const fs::path& path);
+    void closeLogFile();
     void log(LogLevel level, const std::string& text);
     std::vector<LogEntry> logsAfter(uint64_t sequence) const;
     uint64_t latestLogSequence() const;
@@ -140,6 +151,8 @@ private:
     uint16_t listenPort_ = 0;
     bool serverListening_ = false;
     bool discoveryActive_ = false;
+    bool ftpListening_ = false;
+    uint16_t ftpPort_ = 0;
     std::string serviceMessage_;
     fs::path receiveDirectory_;
     bool allowIncoming_ = true;
@@ -149,6 +162,9 @@ private:
 
     uint64_t nextLogSequence_ = 1;
     std::deque<LogEntry> logs_;
+    fs::path logFilePath_;
+    std::ofstream logFile_;
+    uint64_t logFileBytes_ = 0;
 
     struct PeerRecord {
         std::string id;
