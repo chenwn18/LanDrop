@@ -23,6 +23,8 @@
 #include "core/util.h"
 
 #ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -455,6 +457,115 @@ public:
         return true;
     }
 
+    // Starts a download, lets the server fill its send buffer, then sends
+    // ABOR. The server must notice it while waiting for the data connection
+    // to become writable, not after the 30-second stall timeout.
+    bool abortWithCommand(const std::string& remotePath, std::string& error) {
+        uint16_t dataPort = 0;
+        if (!passivePort(dataPort, error)) {
+            return false;
+        }
+        std::unique_ptr<Socket> data = openData(dataPort, error);
+        if (!data) {
+            return false;
+        }
+        if (!sendCommand("RETR " + remotePath, error)) {
+            return false;
+        }
+        int code = 0;
+        std::string text;
+        if (!readReply(code, text, error)) {
+            return false;
+        }
+        if (code != 150) {
+            error = "RETR did not return 150: " + text;
+            return false;
+        }
+        char buffer[64 * 1024];
+        std::size_t received = 0;
+        if (data->recvSome(buffer, sizeof(buffer), received, 5000, nullptr,
+                           error) != Socket::RecvStatus::Data) {
+            error = "could not read the start of the download: " + error;
+            return false;
+        }
+        // Stop reading so the server blocks in the data-send path.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!sendCommand("ABOR", error)) {
+            return false;
+        }
+        if (!readReply(code, text, error)) {
+            return false;
+        }
+        if (code != 426) {
+            error = "ABOR did not return 426: " + text;
+            return false;
+        }
+        if (!readReply(code, text, error)) {
+            return false;
+        }
+        if (code != 226) {
+            error = "ABOR did not return 226: " + text;
+            return false;
+        }
+        data.reset();
+        return command("NOOP", 200, error);
+    }
+
+    // Starts a download, reads only a small prefix, then closes the data
+    // connection without draining it. The server must report 426 and keep the
+    // control session alive.
+    bool abortDownload(const std::string& remotePath, std::string& error) {
+        uint16_t dataPort = 0;
+        if (!passivePort(dataPort, error)) {
+            return false;
+        }
+        std::unique_ptr<Socket> data = openData(dataPort, error);
+        if (!data) {
+            return false;
+        }
+        if (!sendCommand("RETR " + remotePath, error)) {
+            return false;
+        }
+        int code = 0;
+        std::string text;
+        if (!readReply(code, text, error)) {
+            return false;
+        }
+        if (code != 150) {
+            error = "RETR did not return 150: " + text;
+            return false;
+        }
+        char buffer[64 * 1024];
+        std::size_t received = 0;
+        const Socket::RecvStatus status =
+            data->recvSome(buffer, sizeof(buffer), received, 5000, nullptr,
+                           error);
+        if (status != Socket::RecvStatus::Data || received == 0) {
+            error = "could not read the start of the download: " + error;
+            return false;
+        }
+#ifndef _WIN32
+        // Force an RST even if the kernel has already drained the unread
+        // bytes; this is the abrupt client disconnect that used to turn
+        // sendfile()'s EPIPE into SIGPIPE for the whole process.
+        struct linger lingerOption {};
+        lingerOption.l_onoff = 1;
+        lingerOption.l_linger = 0;
+        setsockopt(data->native(), SOL_SOCKET, SO_LINGER, &lingerOption,
+                   sizeof(lingerOption));
+#endif
+        data.reset();
+        if (!readReply(code, text, error)) {
+            return false;
+        }
+        if (code != 426) {
+            error = "aborted RETR did not return 426: " + text;
+            return false;
+        }
+        // The session and the whole server process must still be usable.
+        return command("NOOP", 200, error);
+    }
+
     // Keeps the server in the middle of a transfer for `stallMs` by not
     // reading any payload until the preliminary reply has been received and
     // the delay has elapsed.
@@ -579,6 +690,8 @@ void runFtpTests(int& checks, int& failures) {
     expect(client.command("SYST", 215, error), "SYST", checks, failures);
     expect(client.command("FEAT", 211, error), "FEAT", checks, failures);
     expect(client.command("OPTS UTF8 ON", 200, error), "OPTS UTF8 ON", checks,
+           failures);
+    expect(client.command("EPSV ALL", 200, error), "EPSV ALL", checks,
            failures);
     expect(client.command("TYPE I", 200, error), "TYPE I", checks, failures);
     expect(client.command("TYPE A", 200, error), "TYPE A is accepted",
@@ -754,6 +867,18 @@ void runFtpTests(int& checks, int& failures) {
     expect(readFile(root / pathFromUtf8("中文 文件.bin")) == unicodePayload,
            "UTF-8 filename content matches", checks, failures);
 
+#ifndef _WIN32
+    // POSIX filesystems keep case exactly; uploading both spellings must not
+    // let one overwrite the other.
+    expect(client.uploadFile("/Report.txt", "upper", 0, error),
+           "case-sensitive upload Report.txt: " + error, checks, failures);
+    expect(client.uploadFile("/report.txt", "lower", 0, error),
+           "case-sensitive upload report.txt: " + error, checks, failures);
+    expect(readFile(root / "Report.txt") == "upper" &&
+               readFile(root / "report.txt") == "lower",
+           "case-variant names remain distinct on Linux", checks, failures);
+#endif
+
     std::string listing;
     expect(client.list("LIST", "/", listing, error),
            "LIST root: " + error, checks, failures);
@@ -805,6 +930,32 @@ void runFtpTests(int& checks, int& failures) {
            "LIST hides .landrop-parts", checks, failures);
     expect(client.command("CWD /.landrop-parts", 550, error),
            "cache directory is inaccessible over FTP", checks, failures);
+#ifndef _WIN32
+    // Case-insensitive POSIX mounts (for example a userspace FUSE mount)
+    // resolve these spellings to the same directory. Reserve them on every
+    // platform so the cache cannot be reached through an alias.
+    fs::create_directories(root / ".LANDROP-PARTS");
+    {
+        std::ofstream secret(root / ".LANDROP-PARTS" / "secret.txt",
+                             std::ios::binary);
+        secret << "case-cache-only";
+    }
+    std::string aliasListing;
+    expect(client.list("LIST", "/", aliasListing, error) &&
+               aliasListing.find(".LANDROP-PARTS") == std::string::npos,
+           "LIST hides the case-variant cache directory on Linux", checks,
+           failures);
+    expect(client.command("CWD /.LANDROP-PARTS", 550, error),
+           "case-variant cache directory is inaccessible on Linux", checks,
+           failures);
+    expect(!client.uploadFile("/.Landrop-Parts/alias-escape.txt", "escape",
+                              0, error),
+           "case-variant cache directory rejects STOR on Linux", checks,
+           failures);
+    expect(!fs::exists(root / ".LANDROP-PARTS" / "alias-escape.txt"),
+           "case-variant cache directory did not create a file", checks,
+           failures);
+#endif
 #ifdef _WIN32
     // NTFS is case-insensitive: without folding, /.LANDROP-PARTS resolves to
     // the protected cache directory and exposes its contents. A dedicated
@@ -973,6 +1124,26 @@ void runFtpTests(int& checks, int& failures) {
                   << " MiB/s\n";
     }
 
+    expect(client.abortWithCommand("/throughput.bin", error),
+           "ABOR is handled while the data connection is blocked: " + error,
+           checks, failures);
+#ifndef _WIN32
+    // A client that drops the data connection mid-download makes the server
+    // write to a reset socket. On Linux the sendfile() path must not deliver
+    // SIGPIPE to the process; the session should report 426 and stay usable.
+    // The race depends on whether the server is inside sendfile() when the
+    // reset arrives, so repeat it enough times to cover both timings. This
+    // also verifies that ABOR state does not leak into the next transfer.
+    bool abortsHandled = true;
+    for (int attempt = 0; attempt < 20 && abortsHandled; ++attempt) {
+        abortsHandled = client.abortDownload("/throughput.bin", error);
+    }
+    expect(abortsHandled,
+           "repeated aborted downloads are handled and the server survives: " +
+               error,
+           checks, failures);
+#endif
+
     // Anonymous writing follows the existing "allow other devices to send
     // files" switch, while downloads remain available in read-only mode.
     controller.setAllowIncoming(false);
@@ -1047,6 +1218,111 @@ void runFtpTests(int& checks, int& failures) {
         }
     }
 
+    // Exercise the buffered read()/send() path used when sendfile() is not
+    // available (for example on some network filesystems), including ABOR
+    // while the data socket is blocked.
+    {
+        const fs::path fallbackRoot = root / "fallback-root";
+        fs::create_directories(fallbackRoot);
+        std::error_code copyError;
+        const bool copied = fs::copy_file(
+            root / "throughput.bin", fallbackRoot / "large.bin",
+            fs::copy_options::overwrite_existing, copyError);
+        expect(copied, "fallback test file copy: " + copyError.message(),
+               checks, failures);
+        if (copied) {
+            CoreState fallbackState;
+            fallbackState.setAllowIncoming(true);
+            FtpServerOptions fallbackOptions;
+            fallbackOptions.port = 0;
+            fallbackOptions.root = fallbackRoot;
+            fallbackOptions.useSendfile = false;
+            FtpServer fallbackServer(fallbackState, fallbackOptions);
+            std::string fallbackError;
+            const bool fallbackStarted =
+                fallbackServer.start(fallbackError);
+            expect(fallbackStarted,
+                   "buffered-fallback FTP starts: " + fallbackError, checks,
+                   failures);
+            if (fallbackStarted) {
+                FtpClient fallbackClient;
+                const bool fallbackConnected =
+                    fallbackClient.connectTo(fallbackServer.port(),
+                                             fallbackError) &&
+                    fallbackClient.login(fallbackError);
+                expect(fallbackConnected,
+                       "buffered-fallback client connects: " + fallbackError,
+                       checks, failures);
+                if (fallbackConnected) {
+                    std::string fallbackDownload;
+                    expect(fallbackClient.downloadFile("/large.bin",
+                                                       fallbackDownload, 0,
+                                                       fallbackError) &&
+                               fallbackDownload == large,
+                           "buffered fallback download matches: " +
+                               fallbackError,
+                           checks, failures);
+#ifndef _WIN32
+                    expect(fallbackClient.abortWithCommand(
+                               "/large.bin", fallbackError),
+                           "ABOR during buffered fallback is prompt: " +
+                               fallbackError,
+                           checks, failures);
+#endif
+                    expect(fallbackClient.quit(fallbackError),
+                           "buffered-fallback QUIT", checks, failures);
+                }
+                fallbackServer.stop();
+            }
+        }
+    }
+
+    // A directory larger than the configured listing bound is refused
+    // instead of being collected without limit.
+    {
+        const fs::path limitRoot = root / "limit-root";
+        fs::create_directories(limitRoot);
+        for (int i = 0; i < 5; ++i) {
+            std::ofstream file(
+                limitRoot / pathFromUtf8("file" + std::to_string(i) + ".txt"),
+                std::ios::binary);
+            file << "x";
+        }
+        CoreState limitState;
+        FtpServerOptions limitOptions;
+        limitOptions.port = 0;
+        limitOptions.root = limitRoot;
+        limitOptions.maxListingEntries = 3;
+        FtpServer limitServer(limitState, limitOptions);
+        std::string limitError;
+        const bool limitStarted = limitServer.start(limitError);
+        expect(limitStarted, "listing-limit FTP starts: " + limitError,
+               checks, failures);
+        if (limitStarted) {
+            FtpClient limitClient;
+            const bool limitConnected =
+                limitClient.connectTo(limitServer.port(), limitError) &&
+                limitClient.login(limitError);
+            expect(limitConnected,
+                   "listing-limit client connects: " + limitError, checks,
+                   failures);
+            if (limitConnected) {
+                expect(limitClient.command("LIST /", 425, limitError),
+                       "LIST without a data connection is rejected before "
+                       "scanning",
+                       checks, failures);
+                std::string limitListing;
+                expect(!limitClient.list("LIST", "/", limitListing,
+                                         limitError),
+                       "oversized directory listing is refused", checks,
+                       failures);
+                expect(limitClient.quit(limitError),
+                       "listing-limit QUIT", checks, failures);
+            }
+            limitServer.stop();
+        }
+    }
+
     expect(client.quit(error), "QUIT", checks, failures);
     controller.stop();
     expect(!controller.running(), "controller stopped", checks, failures);
@@ -1099,6 +1375,33 @@ void runFtpTests(int& checks, int& failures) {
     } else {
         expect(false, "auth FTP controller starts: " + authError, checks,
                failures);
+    }
+
+    // Invalid credentials must keep FTP closed rather than fall back to
+    // anonymous access.
+    {
+        AppController invalidController;
+        ControllerOptions invalidOptions;
+        invalidOptions.receiveDirectory = root / "invalid-inbox";
+        invalidOptions.ftpRoot = root;
+        invalidOptions.enableFtp = true;
+        invalidOptions.ftpPort = 0;
+        invalidOptions.enableDiscovery = false;
+        invalidOptions.listenPort = 0;
+        invalidOptions.ftpCredentialsInvalid = true;
+        std::string invalidError;
+        const bool invalidStarted =
+            invalidController.start(invalidOptions, invalidError);
+        expect(invalidStarted,
+               "controller starts with invalid FTP credentials: " +
+                   invalidError,
+               checks, failures);
+        expect(!invalidController.snapshot().ftpListening,
+               "FTP does not start with invalid credentials", checks,
+               failures);
+        expect(invalidError.find("FTP 配置") != std::string::npos,
+               "invalid FTP credentials are reported", checks, failures);
+        invalidController.stop();
     }
 
     // With no explicit ftp_root, the FTP root follows the receive directory
@@ -1284,6 +1587,29 @@ void runFtpTests(int& checks, int& failures) {
         expect(!reloaded.allowIncoming,
                "portable opt-out is honored on later starts", checks,
                failures);
+
+        // A legacy file with an unrepresentable password must not be
+        // migrated into a portable file that allows an empty password.
+        const fs::path invalidLegacyRoot = settingsRoot / "invalid-legacy";
+        const fs::path invalidPrimary =
+            invalidLegacyRoot / "settings.ini";
+        const fs::path invalidLegacy =
+            invalidLegacyRoot / "old" / "settings.ini";
+        fs::create_directories(invalidLegacy.parent_path(), settingsError);
+        {
+            std::ofstream out(invalidLegacy, std::ios::binary);
+            out << "ftp_user=alice\n";
+            out << "ftp_password=";
+            out.put(static_cast<char>(0xff));
+            out << "\n";
+        }
+        const AppSettings invalidMigrated = SettingsStore::loadFrom(
+            invalidPrimary, invalidLegacy, defaultInbox);
+        expect(invalidMigrated.ftpCredentialsInvalid,
+               "invalid legacy credentials fail closed", checks, failures);
+        expect(!fs::exists(invalidPrimary),
+               "invalid legacy credentials are not migrated", checks,
+               failures);
         fs::remove_all(settingsRoot, settingsError);
     }
 
@@ -1377,7 +1703,87 @@ void runFtpTests(int& checks, int& failures) {
             expect(readFile(settingsPath) == beforeLoad,
                    "existing settings.ini is used without being rewritten",
                    checks, failures);
+#ifndef _WIN32
+            struct stat settingsInfo {};
+            expect(::stat(settingsPath.c_str(), &settingsInfo) == 0 &&
+                       (settingsInfo.st_mode & 0777) == 0600,
+                   "settings.ini with credentials is private", checks,
+                   failures);
+#endif
         }
+
+        // A credential line that cannot be represented must not silently
+        // degrade into anonymous or empty-password access.
+        const fs::path invalidSettings = configRoot / "invalid.ini";
+        {
+            std::ofstream out(invalidSettings, std::ios::binary);
+            out << "receive_dir=" << genericPathToUtf8(configRoot / "inbox")
+                << "\n";
+            out << "ftp_user=alice\n";
+            out << "ftp_password=";
+            out.put(static_cast<char>(0xff));
+            out << "\n";
+        }
+        const AppSettings invalid = SettingsStore::loadFrom(
+            invalidSettings, invalidSettings, configRoot / "inbox");
+        expect(invalid.ftpCredentialsInvalid,
+               "invalid FTP credentials fail closed", checks, failures);
+        const fs::path passwordOnly = configRoot / "password-only.ini";
+        {
+            std::ofstream out(passwordOnly, std::ios::binary);
+            out << "receive_dir=" << genericPathToUtf8(configRoot / "inbox")
+                << "\n";
+            out << "ftp_password=secret\n";
+        }
+        const AppSettings passwordOnlySettings = SettingsStore::loadFrom(
+            passwordOnly, passwordOnly, configRoot / "inbox");
+        expect(passwordOnlySettings.ftpCredentialsInvalid,
+               "a password without a username fails closed", checks,
+               failures);
+        AppSettings passwordOnlySave = saved;
+        passwordOnlySave.ftpUsername.clear();
+        std::string passwordOnlyError;
+        expect(!SettingsStore::saveTo(configRoot / "password-only-save.ini",
+                                      passwordOnlySave, passwordOnlyError),
+               "saving a password without a username is rejected", checks,
+               failures);
+        AppSettings tooLong = saved;
+        tooLong.ftpPassword.assign(257, 'x');
+        std::string tooLongError;
+        const fs::path tooLongPath = configRoot / "too-long.ini";
+        expect(!SettingsStore::saveTo(tooLongPath, tooLong, tooLongError),
+               "oversized FTP password is rejected on save", checks,
+               failures);
+
+        const fs::path largeSettings = configRoot / "large.ini";
+        {
+            std::ofstream out(largeSettings, std::ios::binary);
+            out << "# padding\n";
+            out << std::string(70 * 1024, 'x') << "\n";
+        }
+        const AppSettings large = SettingsStore::loadFrom(
+            largeSettings, largeSettings, configRoot / "inbox");
+        expect(large.ftpCredentialsInvalid,
+               "oversized settings fail closed for FTP", checks, failures);
+#ifndef _WIN32
+        if (::geteuid() != 0) {
+            const fs::path unreadable = configRoot / "unreadable.ini";
+            {
+                std::ofstream out(unreadable, std::ios::binary);
+                out << "ftp_user=alice\nftp_password=secret\n";
+            }
+            std::error_code permissionError;
+            fs::permissions(unreadable, fs::perms::none,
+                            fs::perm_options::replace, permissionError);
+            if (!permissionError) {
+                const AppSettings denied = SettingsStore::loadFrom(
+                    unreadable, unreadable, configRoot / "inbox");
+                expect(denied.ftpCredentialsInvalid,
+                       "unreadable settings fail closed for FTP", checks,
+                       failures);
+            }
+        }
+#endif
         if (hadConfigOverride) {
             setEnvironment("LANDROP_CONFIG_DIR", previousConfig);
         } else {

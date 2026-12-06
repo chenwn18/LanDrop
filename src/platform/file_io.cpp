@@ -222,9 +222,10 @@ bool FileWriter::handleIsValid() const {
 }
 
 bool FileWriter::openAt(const fs::path& path, uint64_t offset,
-                        std::string& error) {
+                        std::string& error, unsigned permissions) {
     close();
 #ifdef _WIN32
+    (void)permissions;
     HANDLE handle = CreateFileW(
         path.native().c_str(), GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
@@ -260,7 +261,8 @@ bool FileWriter::openAt(const fs::path& path, uint64_t offset,
     int fd;
     do {
         fd = ::open(path.c_str(),
-                    O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+                    O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+                    static_cast<mode_t>(permissions));
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         error = "无法创建临时文件: " + pathToUtf8(path) + " — " +
@@ -411,19 +413,28 @@ bool atomicReplaceFile(const fs::path& source, const fs::path& destination,
     // Flush the destination directory entry so a crash right after success
     // cannot leave the verified file missing. Failure is non-fatal: the
     // rename itself already succeeded.
-    const fs::path parent = destination.parent_path();
-    if (!parent.empty()) {
-        int dirFd;
-        do {
-            dirFd = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
-        } while (dirFd < 0 && errno == EINTR);
-        if (dirFd >= 0) {
-            (void)fsync(dirFd);
-            ::close(dirFd);
-        }
-    }
+    syncParentDirectory(destination);
 #endif
     return true;
+}
+
+void syncParentDirectory(const fs::path& path) {
+#ifndef _WIN32
+    const fs::path parent = path.parent_path();
+    if (parent.empty()) {
+        return;
+    }
+    int dirFd;
+    do {
+        dirFd = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    } while (dirFd < 0 && errno == EINTR);
+    if (dirFd >= 0) {
+        (void)fsync(dirFd);
+        ::close(dirFd);
+    }
+#else
+    (void)path;
+#endif
 }
 
 bool removeFileIfExists(const fs::path& path, std::string& error) {
@@ -438,7 +449,7 @@ bool removeFileIfExists(const fs::path& path, std::string& error) {
 }
 
 bool writeFileAtomic(const fs::path& path, const void* data, std::size_t size,
-                     std::string& error) {
+                     std::string& error, unsigned permissions) {
     const fs::path parent = path.parent_path();
     if (!parent.empty() && !ensureDirectories(parent, error)) {
         return false;
@@ -447,7 +458,7 @@ bool writeFileAtomic(const fs::path& path, const void* data, std::size_t size,
     temporary += pathFromUtf8(".tmp." + randomHex(6));
     {
         FileWriter writer;
-        if (!writer.openAt(temporary, 0, error)) {
+        if (!writer.openAt(temporary, 0, error, permissions)) {
             return false;
         }
         if (size != 0 && !writer.writeAll(data, size, error)) {

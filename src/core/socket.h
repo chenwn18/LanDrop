@@ -49,6 +49,13 @@ public:
     RecvStatus recvSome(void* data, std::size_t capacity,
                         std::size_t& received, int timeoutMs,
                         const std::atomic<bool>* abort, std::string& error);
+    // Sends a single available chunk.  A timeout means no bytes were sent and
+    // the caller may retry, which lets protocols keep servicing their control
+    // channel while a peer is not reading.
+    enum class SendStatus { Data, Timeout, Aborted, Error };
+    SendStatus sendSome(const void* data, std::size_t size, std::size_t& sent,
+                        int timeoutMs, const std::atomic<bool>* abort,
+                        std::string& error);
     bool waitReadable(int timeoutMs, const std::atomic<bool>* abort,
                       bool& aborted, std::string& error) const;
     bool waitWritable(int timeoutMs, const std::atomic<bool>* abort,

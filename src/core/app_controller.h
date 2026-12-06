@@ -33,6 +33,7 @@ struct ControllerOptions {
     std::filesystem::path ftpRoot;
     std::string ftpUsername;
     std::string ftpPassword;
+    bool ftpCredentialsInvalid = false;
     // Empty disables file logging (library/tests).  The shipped UI points
     // this at <configDirectory>/landrop.log.
     std::filesystem::path logFilePath;

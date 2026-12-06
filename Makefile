@@ -47,7 +47,8 @@ CORE_SOURCES := \
 
 APP_SOURCES := $(CORE_SOURCES) src/ui/ui_x11.cpp src/main.cpp
 TEST_SOURCES := $(CORE_SOURCES) tests/test_core.cpp tests/test_ftp.cpp
-HEADERS := $(wildcard src/*.h src/core/*.h src/platform/*.h src/ui/*.h)
+HEADERS := $(wildcard src/*.h src/core/*.h src/platform/*.h src/ui/*.h) \
+           $(wildcard tests/*.h)
 
 .PHONY: all test clean run install
 

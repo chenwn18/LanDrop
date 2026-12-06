@@ -46,6 +46,10 @@ std::string caseFoldForComparison(const std::string& utf8);
 
 bool openInFileManager(const fs::path& path, std::string& error);
 void sleepMilliseconds(int milliseconds);
+// Best-effort protection for a file that may contain credentials. POSIX uses
+// owner-only permissions; Windows replaces the DACL with one ACE for the
+// current user. Filesystems without ACL support are left unchanged.
+void restrictFileToCurrentUser(const fs::path& path);
 
 #ifdef _WIN32
 std::string wideToUtf8(const std::wstring& value);
@@ -93,7 +97,11 @@ public:
     // Opens (or creates) the file and positions it at `offset`, truncating any
     // bytes beyond that offset.  Resuming therefore starts from a known-good
     // prefix.
-    bool openAt(const fs::path& path, uint64_t offset, std::string& error);
+    // `permissions` is applied on POSIX; Windows inherits the destination
+    // ACL. Settings use 0600 because the file may contain a plaintext
+    // password.
+    bool openAt(const fs::path& path, uint64_t offset, std::string& error,
+                unsigned permissions = 0666);
     bool writeAll(const void* buffer, std::size_t size, std::string& error);
     bool sync(std::string& error);
     void close();
@@ -109,8 +117,11 @@ bool directoryExists(const fs::path& path);
 bool ensureDirectories(const fs::path& path, std::string& error);
 bool atomicReplaceFile(const fs::path& source, const fs::path& destination,
                        std::string& error);
+// Best-effort durability for a newly created directory entry (POSIX). This
+// is a no-op on Windows, where the file-system journal covers the name.
+void syncParentDirectory(const fs::path& path);
 bool removeFileIfExists(const fs::path& path, std::string& error);
 bool writeFileAtomic(const fs::path& path, const void* data, std::size_t size,
-                     std::string& error);
+                     std::string& error, unsigned permissions = 0666);
 
 }  // namespace landrop

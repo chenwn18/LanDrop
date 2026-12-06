@@ -14,6 +14,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -245,6 +247,36 @@ bool isWithinRoot(const fs::path& root, const fs::path& target) {
     return true;
 }
 
+// The resume cache must stay inaccessible through every alias a filesystem
+// may accept. Case-insensitive POSIX mounts (userspace FUSE, some SMB/NTFS
+// mounts) resolve ".LANDROP-PARTS" to ".landrop-parts", and dot-stripping
+// mounts may accept a trailing dot or space. Reserve those spellings on every
+// platform; only the exact cache name is ever used internally.
+bool reservedCacheComponent(const std::string& component) {
+    std::string folded = toLowerAscii(component);
+    while (!folded.empty() &&
+           (folded.back() == '.' || folded.back() == ' ')) {
+        folded.pop_back();
+    }
+    return folded == kCacheDirectoryName;
+}
+
+// True when `target` (already known to be within `root`) names the cache
+// directory itself or anything below it.
+bool isCachePath(const fs::path& root, const fs::path& target) {
+    auto rootPart = root.begin();
+    auto targetPart = target.begin();
+    for (; rootPart != root.end(); ++rootPart, ++targetPart) {
+        if (targetPart == target.end()) {
+            return false;
+        }
+    }
+    if (targetPart == target.end()) {
+        return false;
+    }
+    return reservedCacheComponent(pathToUtf8(*targetPart));
+}
+
 std::string quotedFtpPath(std::string path) {
     std::string escaped;
     escaped.reserve(path.size() + 8);
@@ -271,6 +303,22 @@ public:
     }
 
     void run() {
+#ifndef _WIN32
+        // sendfile(2) has no MSG_NOSIGNAL equivalent. A client that closes
+        // the data connection while a download is in flight can make
+        // sendfile() raise SIGPIPE, whose default action terminates the
+        // entire application. Session threads are dedicated to one client,
+        // so block SIGPIPE for the lifetime of this thread; a pending signal
+        // is discarded when the thread exits.
+        sigset_t blockedSignals;
+        sigemptyset(&blockedSignals);
+        sigaddset(&blockedSignals, SIGPIPE);
+        if (pthread_sigmask(SIG_BLOCK, &blockedSignals, nullptr) != 0) {
+            server_.state_.log(
+                LogLevel::Warning,
+                "FTP 会话线程无法屏蔽 SIGPIPE，客户端异常断开可能导致进程退出");
+        }
+#endif
         server_.state_.log(LogLevel::Info,
                            "FTP 客户端已连接: " + displayPeer());
         reply(220, "LanDrop FTP server ready.");
@@ -522,7 +570,13 @@ private:
         } else if (command == "PASV") {
             handlePasv(false);
         } else if (command == "EPSV") {
-            handlePasv(true);
+            if (toUpperAscii(trim(argument)) == "ALL") {
+                // RFC 2428: EPSV ALL is a client promise, not a request for
+                // a passive port, so it must not open a listener.
+                reply(200, "EPSV ALL ok.");
+            } else {
+                handlePasv(true);
+            }
         } else if (command == "PORT") {
             handlePort(argument);
         } else if (command == "EPRT") {
@@ -752,10 +806,10 @@ private:
             return false;
         }
         // The component check above rejects the literal name, but case
-        // aliases (Windows) and 8.3 short names only become visible after
-        // canonicalization. Reject anything that resolves into the cache.
-        const fs::path cacheRoot = root / pathFromUtf8(kCacheDirectoryName);
-        if (isWithinRoot(cacheRoot, canonical)) {
+        // aliases (Windows, case-insensitive POSIX mounts) and 8.3 short
+        // names only become visible after canonicalization. Reject anything
+        // that resolves into the cache.
+        if (isCachePath(root, canonical)) {
             error = "the LanDrop cache directory is not accessible over FTP";
             return false;
         }
@@ -779,10 +833,10 @@ private:
             return false;
         }
         // Fold on case-insensitive filesystems: on Windows, .LANDROP-PARTS
-        // and 8.3 aliases name the same directory as .landrop-parts.
-        static const std::string foldedCacheName =
-            caseFoldForPathComparison(kCacheDirectoryName);
-        if (caseFoldForPathComparison(component) == foldedCacheName) {
+        // and 8.3 aliases name the same directory as .landrop-parts. The
+        // same reservation is applied on POSIX so a case-insensitive mount
+        // cannot expose the cache.
+        if (reservedCacheComponent(component)) {
             error = "the LanDrop cache directory is not accessible over FTP";
             return false;
         }
@@ -1036,6 +1090,42 @@ private:
         }
     }
 
+    // Waits for the data socket to become writable while continuing to
+    // service the control connection. sendfile()/send() can otherwise block
+    // for the full data timeout when the client stops reading, delaying ABOR
+    // (and a dropped control connection) by up to 30 seconds.
+    bool waitForDataWritable(Socket& data, std::string& error) {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(kDataTimeoutMs);
+        for (;;) {
+            if (server_.stop_.load()) {
+                error = "server stopping";
+                return false;
+            }
+            if (pollControlDuringTransfer()) {
+                error = "transfer aborted";
+                return false;
+            }
+            bool aborted = false;
+            std::string waitError;
+            if (data.waitWritable(250, &server_.stop_, aborted, waitError)) {
+                return true;
+            }
+            if (aborted) {
+                error = waitError.empty() ? "operation cancelled" : waitError;
+                return false;
+            }
+            if (!waitError.empty() && waitError != "网络操作超时") {
+                error = waitError;
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                error = "data connection stalled";
+                return false;
+            }
+        }
+    }
+
     bool streamDownload(FileReader& reader, Socket& data, uint64_t offset,
                         uint64_t length, std::string& error) {
         if (!reader.seek(offset, error)) {
@@ -1047,8 +1137,8 @@ private:
         // socket without a user-space copy and is materially faster than
         // read()+send() on loopback and fast LAN links.
         off_t fileOffset = static_cast<off_t>(offset);
-        bool fallback = false;
-        while (remaining > 0) {
+        bool fallback = !server_.options_.useSendfile;
+        while (!fallback && remaining > 0) {
             if (server_.stop_.load()) {
                 error = "server stopping";
                 return false;
@@ -1075,12 +1165,7 @@ private:
                 continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                bool aborted = false;
-                std::string waitError;
-                if (!data.waitWritable(kDataTimeoutMs, &server_.stop_, aborted,
-                                       waitError)) {
-                    error = waitError.empty() ? "data connection stalled"
-                                              : waitError;
+                if (!waitForDataWritable(data, error)) {
                     return false;
                 }
                 continue;
@@ -1109,6 +1194,7 @@ private:
         }
 #endif
 
+        auto lastProgress = std::chrono::steady_clock::now();
         while (remaining > 0) {
             if (server_.stop_.load()) {
                 error = "server stopping";
@@ -1128,12 +1214,41 @@ private:
                 error = "source file ended before the advertised size";
                 return false;
             }
-            if (!data.sendAll(ioBuffer_.data(), obtained, kDataTimeoutMs,
-                              &server_.stop_, error)) {
+            std::size_t sent = 0;
+            while (sent < obtained) {
+                if (server_.stop_.load()) {
+                    error = "server stopping";
+                    return false;
+                }
+                if (pollControlDuringTransfer()) {
+                    error = "transfer aborted";
+                    return false;
+                }
+                std::size_t chunk = 0;
+                const Socket::SendStatus status = data.sendSome(
+                    ioBuffer_.data() + sent, obtained - sent, chunk, 250,
+                    &server_.stop_, error);
+                if (status == Socket::SendStatus::Data) {
+                    sent += chunk;
+                    lastProgress = std::chrono::steady_clock::now();
+                    lastActivity_ = lastProgress;
+                    continue;
+                }
+                if (status == Socket::SendStatus::Timeout) {
+                    if (std::chrono::steady_clock::now() - lastProgress >
+                        std::chrono::milliseconds(kDataTimeoutMs)) {
+                        error = "data connection stalled";
+                        return false;
+                    }
+                    continue;
+                }
+                if (status == Socket::SendStatus::Aborted &&
+                    error.empty()) {
+                    error = "server stopping";
+                }
                 return false;
             }
             remaining -= obtained;
-            lastActivity_ = std::chrono::steady_clock::now();
         }
         return true;
     }
@@ -1252,6 +1367,11 @@ private:
             }
         }
         writer.close();
+        if (!failed && !exists) {
+            // fsync(file) does not guarantee a newly created directory entry
+            // on POSIX; flush the parent so 226 also covers the name.
+            syncParentDirectory(target.local);
+        }
 
         if (failed) {
             if (clientAborted_) {
@@ -1279,6 +1399,7 @@ private:
     }
 
     void handleRetr(const std::string& argument) {
+        clientAborted_ = false;
         ResolvedPath target;
         std::string error;
         if (!resolvePath(argument, false, false, false, target, error)) {
@@ -1386,6 +1507,7 @@ private:
     }
 
     void handleStor(const std::string& argument, bool append) {
+        clientAborted_ = false;
         const std::string normalized = normalizePathArgument(argument);
         const bool namesDirectory =
             !normalized.empty() && normalized.back() == '/';
@@ -1587,7 +1709,12 @@ private:
             error = "not a directory";
             return false;
         }
+        bool tooManyEntries = false;
         auto addEntry = [&](const fs::directory_entry& entry) {
+            if (entries.size() >= server_.options_.maxListingEntries) {
+                tooManyEntries = true;
+                return;
+            }
             std::string name = pathToUtf8(entry.path().filename());
             if (name.empty() || !isValidUtf8(name)) {
                 return;
@@ -1599,9 +1726,7 @@ private:
                     return;
                 }
             }
-            static const std::string foldedCacheName =
-                caseFoldForPathComparison(kCacheDirectoryName);
-            if (caseFoldForPathComparison(name) == foldedCacheName) {
+            if (reservedCacheComponent(name)) {
                 return;
             }
             ListingEntry item;
@@ -1635,9 +1760,16 @@ private:
             }
             for (const fs::directory_entry& entry : iterator) {
                 addEntry(entry);
+                if (tooManyEntries) {
+                    break;
+                }
             }
         } else {
             addEntry(fs::directory_entry(target.local));
+        }
+        if (tooManyEntries) {
+            error = "directory listing exceeds the entry limit";
+            return false;
         }
         std::sort(entries.begin(), entries.end(),
                   [](const ListingEntry& a, const ListingEntry& b) {
@@ -1647,6 +1779,13 @@ private:
     }
 
     void handleListing(const std::string& argument, ListingMode mode) {
+        clientAborted_ = false;
+        // Reject a listing with no data connection before resolving the path
+        // or walking a potentially huge directory.
+        if (!dataModeSelected()) {
+            reply(425, "Use PASV or PORT first.");
+            return;
+        }
         std::string pathArgument = argument;
         if (!pathArgument.empty() && pathArgument.front() == '-') {
             const std::size_t space = pathArgument.find(' ');
@@ -1703,10 +1842,6 @@ private:
             output += "\r\n";
         }
 
-        if (!dataModeSelected()) {
-            reply(425, "Use PASV or PORT first.");
-            return;
-        }
         if (!reply(150, "Opening data connection for directory listing.")) {
             return;
         }
@@ -1815,6 +1950,13 @@ bool FtpServer::start(std::string& error) {
     if (running_.load()) {
         return true;
     }
+    // If a previous accept thread ended after an exception, running_ is
+    // already false but the std::thread is still joinable. Joining here
+    // avoids move-assigning over a joinable thread (std::terminate).
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
+    listener_.reset();
     startupNotice_.clear();
     fs::path root;
     if (!resolveRoot(root, error)) {

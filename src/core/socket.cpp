@@ -625,6 +625,66 @@ bool Socket::sendAllVectored(const void* first, std::size_t firstSize,
     return true;
 }
 
+Socket::SendStatus Socket::sendSome(const void* data, std::size_t size,
+                                    std::size_t& sent, int timeoutMs,
+                                    const std::atomic<bool>* abort,
+                                    std::string& error) {
+    sent = 0;
+    if (!valid()) {
+        error = "套接字未连接";
+        return SendStatus::Error;
+    }
+    if (size == 0) {
+        return SendStatus::Data;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (;;) {
+        if (abort != nullptr && abort->load()) {
+            error = "操作已取消";
+            return SendStatus::Aborted;
+        }
+        const std::size_t request =
+            std::min<std::size_t>(size, INT_MAX);
+#ifdef _WIN32
+        const int result = ::send(
+            socket_, reinterpret_cast<const char*>(bytes),
+            static_cast<int>(request), 0);
+#else
+        const int result = static_cast<int>(
+            ::send(socket_, bytes, request, MSG_NOSIGNAL));
+#endif
+        if (result > 0) {
+            sent = static_cast<std::size_t>(result);
+            return SendStatus::Data;
+        }
+        if (result == 0) {
+            error = "网络发送返回 0 字节";
+            return SendStatus::Error;
+        }
+        const int code = lastSocketError();
+        if (isInterrupted(code)) {
+            continue;
+        }
+        if (isWouldBlock(code)) {
+            std::string waitError;
+            const WaitStatus status =
+                waitSocket(timeoutMs, true, abort, waitError);
+            if (status == WaitStatus::Ready) {
+                continue;
+            }
+            if (status == WaitStatus::Timeout) {
+                error = "网络发送超时";
+                return SendStatus::Timeout;
+            }
+            error = waitError.empty() ? "网络发送失败" : waitError;
+            return status == WaitStatus::Aborted ? SendStatus::Aborted
+                                                 : SendStatus::Error;
+        }
+        error = "发送数据失败: " + socketErrorText(code);
+        return SendStatus::Error;
+    }
+}
+
 Socket::RecvStatus Socket::recvSome(void* data, std::size_t capacity,
                                     std::size_t& received, int timeoutMs,
                                     const std::atomic<bool>* abort,

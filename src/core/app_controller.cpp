@@ -210,16 +210,22 @@ bool AppController::start(const ControllerOptions& options,
     }
 
     if (options.enableFtp) {
-        FtpServerOptions ftpOptions;
-        ftpOptions.port = options.ftpPort;
-        ftpOptions.root = options.ftpRoot;
-        ftpOptions.username = options.ftpUsername;
-        ftpOptions.password = options.ftpPassword;
-        ftp_ = std::make_unique<FtpServer>(state_, std::move(ftpOptions));
-        std::string ftpError;
-        if (!ftp_->start(ftpError)) {
-            addWarning("FTP 服务器启动失败: " + ftpError);
-            ftp_.reset();
+        if (options.ftpCredentialsInvalid) {
+            addWarning(
+                "FTP 配置无法读取，或其中的用户名/密码无效（必须是 UTF-8 "
+                "且不超过 256 字节），FTP 服务器未启动；请修正 settings.ini");
+        } else {
+            FtpServerOptions ftpOptions;
+            ftpOptions.port = options.ftpPort;
+            ftpOptions.root = options.ftpRoot;
+            ftpOptions.username = options.ftpUsername;
+            ftpOptions.password = options.ftpPassword;
+            ftp_ = std::make_unique<FtpServer>(state_, std::move(ftpOptions));
+            std::string ftpError;
+            if (!ftp_->start(ftpError)) {
+                addWarning("FTP 服务器启动失败: " + ftpError);
+                ftp_.reset();
+            }
         }
     }
     const bool ftpListening = ftp_ && ftp_->running();

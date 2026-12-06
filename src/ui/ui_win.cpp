@@ -2111,6 +2111,7 @@ int runWindowsApp(HINSTANCE instance, int showCommand) {
     options.ftpRoot = settings.ftpRoot;
     options.ftpUsername = settings.ftpUsername;
     options.ftpPassword = settings.ftpPassword;
+    options.ftpCredentialsInvalid = settings.ftpCredentialsInvalid;
     options.logFilePath =
         landrop::platform::configDirectory() / L"landrop.log";
 

@@ -30,6 +30,13 @@ struct FtpServerOptions {
     // minutes; tests shorten it to exercise the interaction between transfer
     // progress and the idle timer without waiting for minutes.
     int idleTimeoutMs = 5 * 60 * 1000;
+    // Tests and filesystems without sendfile() support can force the
+    // buffered read()/send() fallback.
+    bool useSendfile = true;
+    // Upper bound on entries collected for one directory listing. It keeps a
+    // huge directory from consuming unbounded memory before the 16 MiB
+    // listing-size check runs. Tests lower it.
+    std::size_t maxListingEntries = 200000;
 };
 
 // A small, focused FTP server (RFC 959 plus the extensions Windows Explorer,

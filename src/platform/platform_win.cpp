@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <vector>
 
 #include "core/util.h"
 
@@ -420,6 +422,51 @@ bool openInFileManager(const fs::path& path, std::string& error) {
 
 void sleepMilliseconds(int milliseconds) {
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+void restrictFileToCurrentUser(const fs::path& path) {
+    // settings.ini may contain a plaintext FTP password. Replace the DACL
+    // with a single full-control ACE for the account running LanDrop and
+    // remove inherited entries. This is best-effort: FAT and some network
+    // shares have no ACL support, and the file remains usable there.
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return;
+    }
+    DWORD needed = 0;
+    (void)GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0) {
+        CloseHandle(token);
+        return;
+    }
+    std::vector<BYTE> buffer(needed);
+    if (!GetTokenInformation(token, TokenUser, buffer.data(), needed,
+                             &needed)) {
+        CloseHandle(token);
+        return;
+    }
+    CloseHandle(token);
+
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    EXPLICIT_ACCESSW access{};
+    access.grfAccessPermissions = FILE_ALL_ACCESS;
+    access.grfAccessMode = SET_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    access.Trustee.ptstrName =
+        reinterpret_cast<LPWSTR>(user->User.Sid);
+
+    PACL acl = nullptr;
+    if (SetEntriesInAclW(1, &access, nullptr, &acl) != ERROR_SUCCESS) {
+        return;
+    }
+    std::wstring nativePath = path.native();
+    (void)SetNamedSecurityInfoW(
+        nativePath.data(), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, acl, nullptr);
+    LocalFree(acl);
 }
 
 }  // namespace platform

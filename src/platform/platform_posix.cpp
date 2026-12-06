@@ -4,6 +4,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -279,6 +280,12 @@ bool openInFileManager(const fs::path& path, std::string& error) {
 
 void sleepMilliseconds(int milliseconds) {
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+void restrictFileToCurrentUser(const fs::path& path) {
+    // writeFileAtomic already creates the settings temporary with 0600; this
+    // also tightens the final path if a filesystem or ACL mapping widened it.
+    (void)::chmod(path.c_str(), 0600);
 }
 
 }  // namespace platform

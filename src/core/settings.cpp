@@ -44,31 +44,50 @@ AppSettings SettingsStore::loadFrom(const fs::path& primaryPath,
     settings.allowIncoming = true;
 
     std::error_code primaryStatusError;
-    const bool primaryOnDisk = fs::exists(primaryPath, primaryStatusError);
+    // A status error (for example, an inaccessible parent directory) is not
+    // proof that the file is absent. Treat it as present so FTP stays closed
+    // instead of falling back to anonymous defaults.
+    const bool primaryOnDisk =
+        fs::exists(primaryPath, primaryStatusError) ||
+        static_cast<bool>(primaryStatusError);
     FileReader reader;
     std::string error;
     const bool primaryOpened = reader.open(primaryPath, error);
     if (primaryOnDisk && !primaryOpened) {
         // The file exists but cannot be opened (permissions, sharing
-        // violation, or a directory).  Never replace a configuration we
-        // could not read; run with defaults for this session and let the
-        // user fix the file.
+        // violation, or a directory). Never replace a configuration we
+        // could not read; run with defaults for this session, but keep FTP
+        // closed because we cannot know whether credentials were configured.
+        settings.ftpCredentialsInvalid = true;
         return settings;
     }
     bool needsSave = !primaryOnDisk && !primaryOpened;
+    bool legacyOnDisk = false;
     if (!primaryOpened) {
         // Older builds stored settings under the per-user config directory.
         // Load once from there and write a copy next to the executable.
         if (legacyPath != primaryPath) {
+            std::error_code legacyStatusError;
+            legacyOnDisk =
+                fs::exists(legacyPath, legacyStatusError) ||
+                static_cast<bool>(legacyStatusError);
             (void)reader.open(legacyPath, error);
         }
     }
     const bool legacySource = !primaryOpened && reader.isOpen();
+    if (!primaryOpened && !reader.isOpen() && legacyOnDisk) {
+        // Do not replace an unreadable legacy configuration with anonymous
+        // defaults; keep FTP closed until the user fixes the file.
+        settings.ftpCredentialsInvalid = true;
+        needsSave = false;
+    }
 
     std::string contents;
     if (reader.isOpen()) {
         if (reader.size() > 64 * 1024) {
-            // Do not overwrite a file we cannot safely parse.
+            // Do not overwrite a file we cannot safely parse, and do not
+            // start FTP without knowing whether credentials are present.
+            settings.ftpCredentialsInvalid = true;
             return settings;
         }
         if (reader.size() == 0) {
@@ -82,6 +101,7 @@ AppSettings SettingsStore::loadFrom(const fs::path& primaryPath,
             if (!reader.read(contents.data(), contents.size(), obtained,
                              error) ||
                 obtained != contents.size()) {
+                settings.ftpCredentialsInvalid = true;
                 return settings;
             }
         }
@@ -143,15 +163,28 @@ AppSettings SettingsStore::loadFrom(const fs::path& primaryPath,
             if (valid && port != 0) {
                 settings.ftpPort = static_cast<uint16_t>(port);
             }
-        } else if (key == "ftp_user" && isValidUtf8(value) &&
-                   value.size() <= 256) {
-            settings.ftpUsername = value;
-        } else if (key == "ftp_password" && isValidUtf8(value) &&
-                   value.size() <= 256) {
-            settings.ftpPassword = value;
+        } else if (key == "ftp_user") {
+            if (isValidUtf8(value) && value.size() <= 256) {
+                settings.ftpUsername = value;
+            } else {
+                // Never let a partially readable credential line turn the
+                // server anonymous; the controller refuses to start FTP.
+                settings.ftpCredentialsInvalid = true;
+            }
+        } else if (key == "ftp_password") {
+            if (isValidUtf8(value) && value.size() <= 256) {
+                settings.ftpPassword = value;
+            } else {
+                settings.ftpCredentialsInvalid = true;
+            }
         }
     }
-    if (needsSave) {
+    if (!settings.ftpPassword.empty() && settings.ftpUsername.empty()) {
+        // A password without a username is not a supported protection mode;
+        // treating it as anonymous would silently expose the share.
+        settings.ftpCredentialsInvalid = true;
+    }
+    if (needsSave && !settings.ftpCredentialsInvalid) {
         std::string saveError;
         (void)SettingsStore::saveTo(primaryPath, settings, saveError);
     }
@@ -186,14 +219,18 @@ bool SettingsStore::saveTo(const fs::path& path, const AppSettings& settings,
         }
     }
     auto validCredential = [](const std::string& text) {
-        return isValidUtf8(text) &&
+        return isValidUtf8(text) && text.size() <= 256 &&
                text.find('\n') == std::string::npos &&
                text.find('\r') == std::string::npos &&
                text.find('\0') == std::string::npos;
     };
     if (!validCredential(settings.ftpUsername) ||
         !validCredential(settings.ftpPassword)) {
-        error = "FTP 用户名或密码包含无法保存的字符";
+        error = "FTP 用户名或密码无效（必须是 UTF-8 且不超过 256 字节）";
+        return false;
+    }
+    if (!settings.ftpPassword.empty() && settings.ftpUsername.empty()) {
+        error = "设置 FTP 密码时必须同时设置用户名";
         return false;
     }
     std::ostringstream stream;
@@ -212,7 +249,14 @@ bool SettingsStore::saveTo(const fs::path& path, const AppSettings& settings,
         stream << "ftp_password=" << settings.ftpPassword << "\n";
     }
     const std::string contents = stream.str();
-    return writeFileAtomic(path, contents.data(), contents.size(), error);
+    // settings.ini can contain the FTP password in plain text. Create the
+    // replacement with owner-only permissions so another local account cannot
+    // read it, including when replacing an older world-readable file.
+    if (!writeFileAtomic(path, contents.data(), contents.size(), error, 0600)) {
+        return false;
+    }
+    platform::restrictFileToCurrentUser(path);
+    return true;
 }
 
 }  // namespace landrop

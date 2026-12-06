@@ -18,6 +18,13 @@ struct AppSettings {
     uint16_t ftpPort = kDefaultFtpPort;
     std::string ftpUsername;
     std::string ftpPassword;
+    // Set when settings.ini cannot be read in full, or contains an ftp_user
+    // or ftp_password value that cannot be represented (not UTF-8, longer
+    // than 256 bytes, or a password without a username). Starting FTP with
+    // only part of a credential pair would silently turn a protected server
+    // into an anonymous or empty-password one, so callers must refuse to
+    // start it until the configuration is corrected.
+    bool ftpCredentialsInvalid = false;
 };
 
 class SettingsStore {

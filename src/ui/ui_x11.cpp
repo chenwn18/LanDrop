@@ -3397,6 +3397,7 @@ int runLinuxApp(int argc, char** argv) {
     options.ftpRoot = settings.ftpRoot;
     options.ftpUsername = settings.ftpUsername;
     options.ftpPassword = settings.ftpPassword;
+    options.ftpCredentialsInvalid = settings.ftpCredentialsInvalid;
     options.logFilePath =
         landrop::platform::configDirectory() / "landrop.log";
     std::string warning;
